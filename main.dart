@@ -196,6 +196,9 @@ class Session {
   }
 
   String get batchName => '${unit.num}';
+
+  /// البيانات اللي بتتكتب على الورقة (عشان نعرف لو الحساب اتغيّر بعد ما الـ PDF اتعمل)
+  String get who => '$name|${unit.name}|${unit.tid}|${building ?? ''}';
 }
 
 const _defNames = <String>[
@@ -2300,7 +2303,7 @@ String _dayKey() {
 /// كل باتش/إيصالات قديمة بتتحفظ هنا كـ "جلسة" (نفس مفاتيح الإعدادات بتاعتها بالظبط)
 /// ومبتتمسحش غير لما الموظف يمسحها بإيده. الأحدث الأول.
 class SavedSlots {
-  static const rcKeys = <String>['draft', 'pdfPath', 'pdfTime', 'pdfImgs', 'rcSentAt', 'rcSentImgs'];
+  static const rcKeys = <String>['draft', 'pdfPath', 'pdfTime', 'pdfImgs', 'rcSentAt', 'rcSentImgs', 'pdfWho'];
   static const biKeys = <String>[
     'batchImg', 'batchSentAt', 'bi_count', 'bi_pi', 'bi_col', 'bi_total', 'systemImg',
     'bt_count', 'bt_pi', 'bt_col', 'bt_total', // الأرقام اللي الموظف كتبها للباتش ده (بتتحفظ وهو بيكتب)
@@ -3003,13 +3006,57 @@ class Store {
     return (file: File(path), time: time);
   }
 
-  static Future<void> setPdf(File f, List<String> imgs) async {
+  static Future<void> setPdf(File f, List<String> imgs, [String? who]) async {
     final p = await _p;
     final old = p.getString('pdfPath');
     if (old != null && old != f.path) await _archiveSentPdf(p, old); // cam: أي PDF بيتبدّل بيتحفظ
     await p.setString('pdfPath', f.path);
     await p.setInt('pdfTime', DateTime.now().millisecondsSinceEpoch);
     await p.setStringList('pdfImgs', imgs);
+    if (who != null) {
+      await p.setString('pdfWho', who);
+    } else {
+      await p.remove('pdfWho');
+    }
+  }
+
+  /// تغيير الحساب: لو PDF الإيصالات اتعمل النهارده ولسه ماتبعتش، وبيانات الحساب اتغيّرت
+  /// (الاسم/الوحدة/المبنى) ← يتعمل تاني بالبيانات الجديدة على الورقة. القديم (الغلط) بيتمسح.
+  /// اللي اتبعت أو من يوم تاني بيفضل زي ما هو.
+  static bool _pdfRefreshing = false;
+  static Future<bool> refreshPdfForAccount(Session s) async {
+    if (_pdfRefreshing) return false;
+    _pdfRefreshing = true;
+    try {
+      final p = await _p;
+      final path = p.getString('pdfPath');
+      final t = p.getInt('pdfTime');
+      if (path == null || t == null || !File(path).existsSync()) return false;
+      if (p.getInt('rcSentAt') != null) return false; // اتبعت
+      final made = DateTime.fromMillisecondsSinceEpoch(t);
+      final n = DateTime.now();
+      if (made.year != n.year || made.month != n.month || made.day != n.day) return false;
+      final who = p.getString('pdfWho');
+      if (who == null) {
+        // PDF من النسخة القديمة: نعتبره بالحساب الحالي
+        await p.setString('pdfWho', s.who);
+        return false;
+      }
+      if (who == s.who) return false;
+      final imgs = (p.getStringList('pdfImgs') ?? []).where((e) => File(e).existsSync()).toList();
+      if (imgs.isEmpty) return false;
+      final f = await buildReceiptsPdf(s, imgs);
+      await p.remove('pdfPath'); // الغلط مبيتحفظش في «ملفاتي»
+      await setPdf(f, imgs, s.who);
+      if (path != f.path) await del(path);
+      AppLog.i('pdf rebuilt after account change');
+      return true;
+    } catch (e, st) {
+      AppLog.e('refreshPdfForAccount', e, st);
+      return false;
+    } finally {
+      _pdfRefreshing = false;
+    }
   }
 
   static Future<void> clearPdf() async {
@@ -3019,6 +3066,7 @@ class Store {
     await p.remove('pdfPath');
     await p.remove('pdfTime');
     await p.remove('pdfImgs');
+    await p.remove('pdfWho');
   }
 
   /// بعد إرسال الإيصالات: الصور والـ PDF بيفضلوا ١٢ ساعة (قابلين للتعديل وإعادة الإرسال).
@@ -5805,6 +5853,9 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _reload() async {
+    if (await Store.refreshPdfForAccount(widget.session) && mounted) {
+      snack(context, 'ملف PDF الإيصالات اتعمل تاني بالبيانات الجديدة');
+    }
     final d = await Store.draft();
     final f = await Store.pdf();
     final bi = await Store.batchImg();
@@ -6053,6 +6104,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _sendPdf() async {
+    if (await Store.refreshPdfForAccount(widget.session)) await _reload();
     final f = pdf;
     if (f == null) return;
     final used = <String>[];
@@ -11936,6 +11988,9 @@ class _ReceiptsScreenState extends State<ReceiptsScreen> {
   Future<void> _load() async {
     final d = await Store.draft();
     final t = await receiptTag(1000, widget.session);
+    if (await Store.refreshPdfForAccount(widget.session) && mounted) {
+      snack(context, 'ملف PDF الإيصالات اتعمل تاني بالبيانات الجديدة');
+    }
     final f = await Store.pdf();
     final used = await Store.pdfImgs();
     final fl = await Store.filter();
@@ -12283,7 +12338,7 @@ class _ReceiptsScreenState extends State<ReceiptsScreen> {
       final f = await buildReceiptsPdf(widget.session, imgs, onProgress: (d, t) {
         if (mounted) setState(() => progress = '$d/$t');
       });
-      await Store.setPdf(f, List.of(imgs));
+      await Store.setPdf(f, List.of(imgs), widget.session.who);
       HapticFeedback.mediumImpact();
       if (mounted) setState(() => built = f);
     } catch (e) {
