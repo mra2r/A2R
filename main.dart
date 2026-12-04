@@ -11875,6 +11875,8 @@ class _ReceiptsScreenState extends State<ReceiptsScreen> {
   }
 
   /// تصوير بطاقة: وش وضهر بالماسح، بيتركّبوا على ورقة واحدة وتتحفظ كإيصال عادي في القايمة.
+  // زرار البطاقة اتشال من الإيصالات (البطاقة مكانها في الاسكنر) — الدالة متسابة لو رجعت
+  // ignore: unused_element
   Future<void> _addIdCard() async {
     if (!await askYesNo(context, 'تصوير بطاقة',
         'هتصوّر وش البطاقة الأول، وبعدين ضهرها، وهيتركبوا في صفحة واحدة تتحفظ هنا.',
@@ -12729,16 +12731,6 @@ class _ReceiptsScreenState extends State<ReceiptsScreen> {
                   ),
                 ),
               ]),
-              const SizedBox(height: 8),
-              SizedBox(
-                width: double.infinity,
-                height: 42,
-                child: OutlinedButton.icon(
-                  onPressed: busy ? null : _addIdCard,
-                  icon: const Icon(Icons.badge_outlined, size: 18),
-                  label: const Text('تصوير بطاقة (وش وضهر في صفحة واحدة)'),
-                ),
-              ),
               const SizedBox(height: 8),
               SizedBox(
                 width: double.infinity,
