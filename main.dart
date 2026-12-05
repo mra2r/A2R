@@ -1728,6 +1728,36 @@ Future<Uint8List> composeBatch(String path, Session s) async {
 /// بيركّب صور الباتشات جنب بعض في صورة واحدة (نفس الطول، فاصل أبيض، شريط أبيض تحت للورقة).
 /// بيرجّع مسار الصورة المجمّعة (JPEG بجودة الباتش) + التخطيط (مكان الورقة).
 /// لو الرامات مكفتش بيصغّر ويحاول تاني (12 ← 6 ← 3 ميجابكسل، والوضع الخفيف 6 ← 3 ← 1.5) بدل ما التطبيق يقع.
+/// RGBA → BMP 24 بت (من غير شفافية) علشان FlutterImageCompress يضغطه JPEG. بيشتغل في Isolate.
+Uint8List _rgbaToBmp(Map<String, dynamic> a) {
+  final px = a['px'] as Uint8List;
+  final w = a['w'] as int, h = a['h'] as int;
+  final rowBytes = ((w * 3 + 3) ~/ 4) * 4;
+  final dataSize = rowBytes * h;
+  final bmp = Uint8List(54 + dataSize);
+  final hd = ByteData.view(bmp.buffer);
+  bmp[0] = 0x42;
+  bmp[1] = 0x4D;
+  hd.setUint32(2, 54 + dataSize, Endian.little);
+  hd.setUint32(10, 54, Endian.little);
+  hd.setUint32(14, 40, Endian.little);
+  hd.setInt32(18, w, Endian.little);
+  hd.setInt32(22, h, Endian.little);
+  hd.setUint16(26, 1, Endian.little);
+  hd.setUint16(28, 24, Endian.little);
+  hd.setUint32(34, dataSize, Endian.little);
+  for (var y = 0; y < h; y++) {
+    var o = 54 + (h - 1 - y) * rowBytes;
+    var j = y * w * 4;
+    for (var x = 0; x < w; x++, j += 4) {
+      bmp[o++] = px[j + 2];
+      bmp[o++] = px[j + 1];
+      bmp[o++] = px[j];
+    }
+  }
+  return bmp;
+}
+
 Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {double tagRatio = 0}) async {
   final sizes = <(int, int)>[];
   for (final f in parts) {
@@ -1739,27 +1769,29 @@ Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {doub
   for (final cap in lite ? const [6000000, 3000000, 1500000] : const [12000000, 6000000, 3000000]) {
     final l = batchMergeLayout(sizes, tagRatio: tagRatio, maxPixels: cap);
     try {
-      final rec = ui.PictureRecorder();
-      final c = Canvas(rec);
-      c.drawRect(Rect.fromLTWH(0, 0, l.w.toDouble(), l.h.toDouble()), Paint()..color = const Color(0xFFFFFFFF));
+      // التركيب على المعالج (CPU) مش كارت الشاشة: كارت الشاشة في موبايلات كتير بيطلّع الصورة الكبيرة مشوشة
+      final canvas = Uint8List(l.w * l.h * 4)..fillRange(0, l.w * l.h * 4, 255);
       for (var i = 0; i < parts.length; i++) {
         final t = l.tiles[i];
-        final im = await decodeImage(await File(parts[i]).readAsBytes(), maxWidth: t.w);
+        final codec = await ui.instantiateImageCodec(await File(parts[i]).readAsBytes(), targetWidth: t.w, targetHeight: t.h);
+        final fr = await codec.getNextFrame();
+        codec.dispose();
+        final im = fr.image;
         try {
-          c.drawImageRect(im, Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
-              Rect.fromLTWH(t.x.toDouble(), t.y.toDouble(), t.w.toDouble(), t.h.toDouble()),
-              Paint()..filterQuality = FilterQuality.high);
+          final bd = await im.toByteData(format: ui.ImageByteFormat.rawRgba);
+          if (bd == null) throw Exception('تعذر دمج الباتشات');
+          final px = _bytesOf(bd);
+          final iw = im.width, ih = math.min(im.height, l.h - t.y);
+          final cw = math.min(iw, l.w - t.x);
+          for (var y = 0; y < ih; y++) {
+            canvas.setRange(((t.y + y) * l.w + t.x) * 4, ((t.y + y) * l.w + t.x + cw) * 4, px, y * iw * 4);
+          }
         } finally {
           im.dispose();
         }
       }
-      final pic = rec.endRecording();
-      final out = await pic.toImage(l.w, l.h);
-      pic.dispose();
-      final bd = await out.toByteData(format: ui.ImageByteFormat.png);
-      out.dispose();
-      if (bd == null) throw Exception('تعذر دمج الباتشات');
-      final jpg = await FlutterImageCompress.compressWithList(_bytesOf(bd),
+      final bmp = await compute(_rgbaToBmp, {'px': canvas, 'w': l.w, 'h': l.h});
+      final jpg = await FlutterImageCompress.compressWithList(bmp,
           minWidth: l.w,
           minHeight: l.h,
           quality: await Store.jpegQuality(profile: ImageQualityProfile.batch),
@@ -4197,7 +4229,7 @@ class BatchMergeLayout {
 /// [sizes] = (عرض، طول) كل صورة. [tagRatio] = طول الورقة ÷ عرضها (0 = من غير شريط للورقة).
 /// الطول المشترك = أقصر صورة (من غير تكبير)، وبيصغر كله لو البكسلات عدّت [maxPixels] (حماية الرامات).
 BatchMergeLayout batchMergeLayout(List<(int, int)> sizes,
-    {double tagRatio = 0, int maxPixels = 16000000, int perRow = 3}) {
+    {double tagRatio = 0, int maxPixels = 16000000, int perRow = 3, int maxSide = 4096}) {
   final n = sizes.length;
   if (n == 0) return const BatchMergeLayout(1, 1, [], 0.5, 0.5, 1);
   final rows = (n + perRow - 1) ~/ perRow;
@@ -4241,6 +4273,11 @@ BatchMergeLayout batchMergeLayout(List<(int, int)> sizes,
   var l = build(hh);
   final px = l.w.toDouble() * l.h;
   if (px > maxPixels) l = build(hh * math.sqrt(maxPixels / px) * 0.995);
+  // أقصى ضلع 4096: كروت شاشة كتير مبتقدرش تعمل صورة أكبر من كده (بتطلع الصورة بايظة/مشوشة)
+  for (var k = 0; k < 4 && math.max(l.w, l.h) > maxSide; k++) {
+    final cur = l.tiles.isEmpty ? hh : l.tiles.first.h.toDouble();
+    l = build(cur * maxSide / math.max(l.w, l.h) * 0.99);
+  }
   return l;
 }
 
