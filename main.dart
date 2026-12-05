@@ -1725,6 +1725,60 @@ Future<Uint8List> composeBatch(String path, Session s) async {
 /// صورة الإيصال النهائية للمشاركة: نفس صفحة الـ PDF (شريط أبيض فيه الورقة فوق الإيصال).
 /// من غير ورقة (إخفاء الورقة) بترجع الصورة زي ما هي.
 /// تركيب وش وضهر البطاقة على ورقة واحدة بيضا (فوق بعض بالطول، بنفس العرض).
+/// بيركّب صور الباتشات جنب بعض في صورة واحدة (نفس الطول، فاصل أبيض، شريط أبيض تحت للورقة).
+/// بيرجّع مسار الصورة المجمّعة (JPEG بجودة الباتش) + التخطيط (مكان الورقة).
+/// لو الرامات مكفتش بيصغّر ويحاول تاني (12 ← 6 ← 3 ميجابكسل، والوضع الخفيف 6 ← 3 ← 1.5) بدل ما التطبيق يقع.
+Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {double tagRatio = 0}) async {
+  final sizes = <(int, int)>[];
+  for (final f in parts) {
+    final s = await imageSize(await File(f).readAsBytes());
+    sizes.add((s.w, s.h));
+  }
+  Object? last;
+  final lite = await Store.perfMode() == PerfMode.lite; // الموبايلات الضعيفة: من الأول أصغر
+  for (final cap in lite ? const [6000000, 3000000, 1500000] : const [12000000, 6000000, 3000000]) {
+    final l = batchMergeLayout(sizes, tagRatio: tagRatio, maxPixels: cap);
+    try {
+      final rec = ui.PictureRecorder();
+      final c = Canvas(rec);
+      c.drawRect(Rect.fromLTWH(0, 0, l.w.toDouble(), l.h.toDouble()), Paint()..color = const Color(0xFFFFFFFF));
+      for (var i = 0; i < parts.length; i++) {
+        final t = l.tiles[i];
+        final im = await decodeImage(await File(parts[i]).readAsBytes(), maxWidth: t.w);
+        try {
+          c.drawImageRect(im, Rect.fromLTWH(0, 0, im.width.toDouble(), im.height.toDouble()),
+              Rect.fromLTWH(t.x.toDouble(), t.y.toDouble(), t.w.toDouble(), t.h.toDouble()),
+              Paint()..filterQuality = FilterQuality.high);
+        } finally {
+          im.dispose();
+        }
+      }
+      final pic = rec.endRecording();
+      final out = await pic.toImage(l.w, l.h);
+      pic.dispose();
+      final bd = await out.toByteData(format: ui.ImageByteFormat.png);
+      out.dispose();
+      if (bd == null) throw Exception('تعذر دمج الباتشات');
+      final jpg = await FlutterImageCompress.compressWithList(_bytesOf(bd),
+          minWidth: l.w,
+          minHeight: l.h,
+          quality: await Store.jpegQuality(profile: ImageQualityProfile.batch),
+          format: CompressFormat.jpeg);
+      if (!_isJpegHeader(jpg)) throw Exception('تعذر دمج الباتشات');
+      final f = File('${(await Store.dir()).path}/batch_${DateTime.now().microsecondsSinceEpoch}.jpg');
+      await f.writeAsBytes(jpg, flush: true);
+      await Store.setQualityProfile(f.path, ImageQualityProfile.batch);
+      await Store.setPosFor(f.path, TagPos(l.tagCx, l.tagCy, l.tagS));
+      AppLog.i('batch composite ${parts.length} parts ${l.w}x${l.h} ${jpg.length ~/ 1024}KB');
+      return (f.path, l);
+    } catch (e, st) {
+      last = e;
+      AppLog.e('batch.composite.$cap', e, st);
+    }
+  }
+  throw Exception(last == null ? 'تعذر دمج الباتشات' : errText(last));
+}
+
 Future<Uint8List> composeIdCard(String frontPath, String backPath) async {
   final f = await decodeImage(await File(frontPath).readAsBytes());
   final b = await decodeImage(await File(backPath).readAsBytes());
@@ -2307,8 +2361,9 @@ class SavedSlots {
   static const biKeys = <String>[
     'batchImg', 'batchSentAt', 'bi_count', 'bi_pi', 'bi_col', 'bi_total', 'systemImg',
     'bt_count', 'bt_pi', 'bt_col', 'bt_total', // الأرقام اللي الموظف كتبها للباتش ده (بتتحفظ وهو بيكتب)
+    'batchParts', 'batchPartsOrd', // صور الباتشات لوحدها لما يكون في أكتر من باتش في الصورة المجمّعة
   ];
-  static const listKeys = <String>{'draft', 'pdfImgs', 'rcSentImgs'};
+  static const listKeys = <String>{'draft', 'pdfImgs', 'rcSentImgs', 'batchParts'};
   static const intKeys = <String>{'pdfTime', 'rcSentAt', 'batchSentAt', 'savedAt'};
   static List<String> keysOf(bool batch) => batch ? biKeys : rcKeys;
 
@@ -2325,6 +2380,7 @@ class SavedSlots {
         ...strList(s['draft']),
         ...strList(s['pdfImgs']),
         ...strList(s['rcSentImgs']),
+        ...strList(s['batchParts']),
         for (final k in ['pdfPath', 'batchImg', 'systemImg'])
           if (s[k] is String) s[k] as String,
       };
@@ -2679,6 +2735,7 @@ class Store {
       }
     }
     await p.setString('batchImg', path);
+    if (fresh) await _retireParts(p, keep: path);
     if (fresh && old != path) {
       for (final k in kBatchTypedKeys) {
         await p.remove(k); // صورة باتش جديدة: الأرقام بتتقرا من جديد
@@ -2687,6 +2744,57 @@ class Store {
     // باتش جديد من الكاميرا/المعرض: صورة السيستم القديمة متتعادلش معاه
     if (fresh && old != null && old != path && !keepSystem) await _clearSystemPhoto(p, archive: true);
     if (fresh && p.getInt('batchSentAt') != null) await _resetBatchMeta(p, archive: true);
+  }
+
+  // --- باتشات كتير في صورة واحدة ---
+  /// صور الباتشات لوحدها (بالترتيب). أقل من 2 = باتش واحد عادي.
+  static Future<List<String>> batchParts() async {
+    final l = (await _p).getStringList('batchParts') ?? [];
+    return l.where((e) => File(e).existsSync()).toList();
+  }
+
+  static Future<void> setBatchParts(List<String> l, {bool? manualOrder}) async {
+    final p = await _p;
+    if (l.length < 2) {
+      await p.remove('batchParts');
+      await p.remove('batchPartsOrd');
+      return;
+    }
+    await p.setStringList('batchParts', l);
+    if (manualOrder != null) {
+      if (manualOrder) {
+        await p.setString('batchPartsOrd', 'manual');
+      } else {
+        await p.remove('batchPartsOrd');
+      }
+    }
+  }
+
+  /// الموظف رتّب الباتشات بإيده (الترتيب التلقائي برقم الباتش بيقف).
+  static Future<bool> batchPartsManual() async => (await _p).getString('batchPartsOrd') == 'manual';
+
+  /// الصورة المجمّعة (أو صورة الباتش الوحيد اللي فاضل) بتبقى صورة الباتش الحالية.
+  /// القديمة بتتمسح بس لو مش واحدة من صور الباتشات (الصورة المجمّعة القديمة نسخة متحسبة).
+  /// مبتصفّرش الأرقام اللي الموظف كتبها ولا صورة السيستم.
+  static Future<void> setBatchComposite(String path) async {
+    final p = await _p;
+    final old = p.getString('batchImg');
+    final parts = p.getStringList('batchParts') ?? [];
+    await p.setString('batchImg', path);
+    if (old != null && old != path && !parts.contains(old)) {
+      final arch = p.getStringList('archive') ?? [];
+      if (!arch.contains(old)) await del(old);
+    }
+  }
+
+  /// باتش جديد/إعادة أخذ: صور الباتشات القديمة بتروح للأرشيف (المسح يدوي بس).
+  static Future<void> _retireParts(SharedPreferences p, {String? keep}) async {
+    final l = p.getStringList('batchParts') ?? [];
+    for (final f in l) {
+      if (f != keep) await _archivePath(p, f);
+    }
+    await p.remove('batchParts');
+    await p.remove('batchPartsOrd');
   }
 
   static Future<void> _resetBatchMeta(SharedPreferences p, {bool archive = false}) async {
@@ -2742,6 +2850,7 @@ class Store {
     final p = await _p;
     final old = p.getString('batchImg');
     if (old != null) await _archivePath(p, old);
+    await _retireParts(p);
     await p.remove('batchImg');
     await _resetBatchMeta(p, archive: true);
   }
@@ -2766,6 +2875,11 @@ class Store {
     final p = await _p;
     final old = p.getString('batchImg');
     if (old != null) await del(old);
+    for (final f in p.getStringList('batchParts') ?? const <String>[]) {
+      await del(f);
+    }
+    await p.remove('batchParts');
+    await p.remove('batchPartsOrd');
     await p.remove('batchImg');
     await _resetBatchMeta(p);
   }
@@ -3288,6 +3402,7 @@ class Store {
       ...await pdfImgs(),
       ...(p.getStringList('rcSentImgs') ?? []),
       if (p.getString('batchImg') != null) p.getString('batchImg')!,
+      ...(p.getStringList('batchParts') ?? const <String>[]),
       if (p.getString('systemImg') != null) p.getString('systemImg')!,
       if (p.getString('pdfPath') != null) p.getString('pdfPath')!,
       for (final s in [...l, ...await saved(!batch)]) ...SavedSlots.files(s),
@@ -3313,6 +3428,7 @@ class Store {
     final keep = <String>{...await draft(), ...await pdfImgs(), ...await archive()};
     final bi = await batchImg();
     if (bi != null) keep.add(bi);
+    keep.addAll(await batchParts()); // صور الباتشات لوحدها (الصورة المجمّعة متكوّنة منها)
     // cam: صفحات السكانر وصورة السيستم متتمسحش في التنضيف التلقائي
     final pp = await _p;
     keep.addAll(pp.getStringList('scanPages') ?? []);
@@ -3667,6 +3783,8 @@ class BatchOcr {
   final bool isSummaryReport; // هل مكتوب عليها SUMMARY REPORT (سمري مش إغلاق باتش)
   final bool isBatchClosed; // هل مكتوب عليها BATCH CLOSED SUCCESSFULLY
   final bool hasText; // هل الـ OCR قرأ نص من الورقة
+  final List<String> sheetCounts, sheetTotals; // عدد/إجمالي كل ورقة لما يكون في أكتر من ورقة في الصورة
+  final List<String> batchNos; // أرقام الباتش المقروءة (BATCH NO)
   const BatchOcr(
     this.count,
     this.total, {
@@ -3680,6 +3798,9 @@ class BatchOcr {
     this.isSummaryReport = false,
     this.isBatchClosed = false,
     this.hasText = false,
+    this.sheetCounts = const [],
+    this.sheetTotals = const [],
+    this.batchNos = const [],
   });
 
   BatchOcr withMeta({
@@ -3690,6 +3811,7 @@ class BatchOcr {
     bool? isSummaryReport,
     bool? isBatchClosed,
     bool? hasText,
+    List<String>? batchNos,
   }) =>
       BatchOcr(
         count,
@@ -3704,10 +3826,15 @@ class BatchOcr {
         isSummaryReport: isSummaryReport ?? this.isSummaryReport,
         isBatchClosed: isBatchClosed ?? this.isBatchClosed,
         hasText: hasText ?? this.hasText,
+        sheetCounts: sheetCounts,
+        sheetTotals: sheetTotals,
+        batchNos: batchNos ?? this.batchNos,
       );
 }
 
-final RegExp _ocrTidKw = RegExp(r'(?:terminal|tid)\s*(?:id)?\s*[:#\-]?\s*(\d{8})', caseSensitive: false);
+// (?!\d): 8 أرقام بس، عشان جزء من رقم التاجر (MERCHANT ID 12 رقم زي 001147023084) ميتحسبش ماكينة
+final RegExp _ocrTidKw = RegExp(r'(?:terminal|tid)\s*(?:id)?\s*[:#\-]?\s*(\d{8})(?!\d)', caseSensitive: false);
+final RegExp _ocrBatchNo = RegExp(r'batch\s*(?:no|n0|number|#)\.?\s*[:#\-]?\s*(\d{3,6})(?!\d)', caseSensitive: false);
 final RegExp _ocrTid50 = RegExp(r'(?<!\d)(50\d{6})(?!\d)');
 final RegExp _ocrDateIso = RegExp(r'(?<!\d)(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)');
 final RegExp _ocrDateDmy = RegExp(r'(?<!\d)(\d{1,2})[-/.](\d{1,2})[-/.](20\d{2})(?!\d)');
@@ -3723,6 +3850,11 @@ BatchOcr _attachBatchMeta(BatchOcr base, List<String> rows) {
   }
   for (final m in _ocrTid50.allMatches(joined)) {
     tidSet.add(m.group(1)!);
+  }
+  final nos = <String>[];
+  for (final m in _ocrBatchNo.allMatches(joined)) {
+    final v = m.group(1)!.padLeft(6, '0');
+    if (!nos.contains(v)) nos.add(v);
   }
   String? rDate;
   var isToday = true;
@@ -3751,8 +3883,12 @@ BatchOcr _attachBatchMeta(BatchOcr base, List<String> rows) {
     isSummaryReport: _ocrSummaryReport.hasMatch(joined),
     isBatchClosed: _ocrBatchClosed.hasMatch(joined),
     hasText: rows.isNotEmpty,
+    batchNos: nos,
   );
 }
+
+/// نفس [_attachBatchMeta] (للاختبارات): الماكينة/التاريخ/رقم الباتش من صفوف النص.
+BatchOcr batchMetaOfRows(BatchOcr base, List<String> rows) => _attachBatchMeta(base, rows);
 
 /// تحذيرات ذكية لمطابقة ورقة الباتش: لازم يكون مكتوب عليها BATCH CLOSED SUCCESSFULLY
 /// غير كده (زي SUMMARY REPORT أو REPRINT أو أي إيصال تاني) يطلع تنبيه فوري.
@@ -3930,7 +4066,9 @@ BatchOcr sumBatchSheets(List<BatchOcr> sheets) {
   return BatchOcr('$n', (cents / 100).toStringAsFixed(2),
       parts: parts,
       missing: missing,
-      detail: parts > 1 ? 'العدد ${cs.join(' + ')} - الإجمالي ${ts.join(' + ')}' : '');
+      detail: parts > 1 ? 'العدد ${cs.join(' + ')} - الإجمالي ${ts.join(' + ')}' : '',
+      sheetCounts: parts > 1 ? cs : const [],
+      sheetTotals: parts > 1 ? ts : const []);
 }
 
 /// صفوف نص الباتش (ورقة أو أكتر فوق بعض). لو مفيش GRAND TOTALS واضح بنرجع للطريقة العامة.
@@ -4038,6 +4176,194 @@ Future<BatchOcr> readBatchInfo(String path) async {
     return _attachBatchMeta(whole, allRows);
   }
 }
+
+// >>> BATCHPARTS — باتشات كتير (كل باتش في صورة لوحده) بتتجمع في صورة واحدة
+/// مكان صورة باتش واحدة جوه الصورة المجمّعة (بالبكسل).
+class BatchTile {
+  final int x, y, w, h;
+  const BatchTile(this.x, this.y, this.w, this.h);
+}
+
+/// تخطيط الصورة المجمّعة: الباتشات جنب بعض بنفس الطول (من الشمال لليمين بالترتيب)،
+/// أكتر من 3 ← صف تاني (الصفوف متوازنة: 4 = 2+2، 5 = 3+2)، فاصل أبيض بينهم،
+/// وشريط أبيض تحت للورقة (مكانها tagCx/tagCy/tagS بنفس وحدات TagPos: نسبة من العرض).
+class BatchMergeLayout {
+  final int w, h;
+  final List<BatchTile> tiles;
+  final double tagCx, tagCy, tagS;
+  const BatchMergeLayout(this.w, this.h, this.tiles, this.tagCx, this.tagCy, this.tagS);
+}
+
+/// [sizes] = (عرض، طول) كل صورة. [tagRatio] = طول الورقة ÷ عرضها (0 = من غير شريط للورقة).
+/// الطول المشترك = أقصر صورة (من غير تكبير)، وبيصغر كله لو البكسلات عدّت [maxPixels] (حماية الرامات).
+BatchMergeLayout batchMergeLayout(List<(int, int)> sizes,
+    {double tagRatio = 0, int maxPixels = 16000000, int perRow = 3}) {
+  final n = sizes.length;
+  if (n == 0) return const BatchMergeLayout(1, 1, [], 0.5, 0.5, 1);
+  final rows = (n + perRow - 1) ~/ perRow;
+  final per = (n + rows - 1) ~/ rows;
+  var hh = sizes.map((e) => e.$2).reduce(math.min).toDouble();
+  if (hh < 1) hh = 1;
+  BatchMergeLayout build(double rh) {
+    final gap = math.max(8, (rh * 0.03).round());
+    final r = rh.round().clamp(1, 1 << 30).toInt();
+    final ws = [for (final s in sizes) math.max(1, (s.$1 * rh / math.max(1, s.$2)).round())];
+    final rowW = <int>[];
+    for (var k = 0; k < rows; k++) {
+      var t = gap;
+      for (var i = k * per; i < math.min(n, (k + 1) * per); i++) {
+        t += ws[i] + gap;
+      }
+      rowW.add(t);
+    }
+    final w = rowW.reduce(math.max);
+    final tiles = <BatchTile>[];
+    for (var k = 0; k < rows; k++) {
+      var x = ((w - rowW[k]) / 2).round() + gap;
+      final y = gap + k * (r + gap);
+      for (var i = k * per; i < math.min(n, (k + 1) * per); i++) {
+        tiles.add(BatchTile(x, y, ws[i], r));
+        x += ws[i] + gap;
+      }
+    }
+    final papersH = gap + rows * (r + gap);
+    var tagS = 1.0, band = 0;
+    if (tagRatio > 0) {
+      final tagW = math.min(w - 2.0 * gap, rh * 0.75);
+      tagS = (tagW / w).clamp(0.05, 1.0).toDouble();
+      band = (tagS * w * tagRatio).ceil() + gap;
+    }
+    final h = papersH + band;
+    final tagCy = tagRatio > 0 ? (papersH + (band - gap) / 2) / w : h / w;
+    return BatchMergeLayout(w, h, tiles, 0.5, tagCy, tagS);
+  }
+
+  var l = build(hh);
+  final px = l.w.toDouble() * l.h;
+  if (px > maxPixels) l = build(hh * math.sqrt(maxPixels / px) * 0.995);
+  return l;
+}
+
+/// نتيجة قراءة كل الباتشات مع بعض.
+class BatchMergeRead {
+  final String? count, total; // null = في باتش مش واضح (الخانات تفضل فاضية)
+  final int slips; // عدد أوراق الباتش كلها (صورة ممكن يبقى فيها أكتر من ورقة)
+  final String detail; // «العدد a + b - الإجمالي x + y»
+  final List<int> unclear; // أرقام الباتشات (1..n) اللي متقرتش كويس
+  const BatchMergeRead(this.count, this.total, this.slips, this.detail, this.unclear);
+}
+
+/// بيجمع قراءة كل صورة باتش (كل صورة اتقرت لوحدها بنفس قراءة الباتش العادية، فلو فيها
+/// كذا ورقة اتقسمت واتجمعت جوه). كله أو مفيش: أي صورة مش واضحة ← العدد والإجمالي فاضيين.
+BatchMergeRead combineBatchPhotos(List<BatchOcr?> rs) {
+  final unclear = <int>[];
+  final cs = <String>[], ts = <String>[];
+  for (var i = 0; i < rs.length; i++) {
+    final r = rs[i];
+    if (r == null || r.count == null || r.total == null || r.missing > 0) {
+      unclear.add(i + 1);
+      continue;
+    }
+    if (r.sheetCounts.isNotEmpty && r.sheetCounts.length == r.sheetTotals.length) {
+      cs.addAll(r.sheetCounts);
+      ts.addAll(r.sheetTotals);
+    } else {
+      cs.add(r.count!);
+      ts.add(r.total!);
+    }
+  }
+  final detail = cs.isEmpty ? '' : 'العدد ${cs.join(' + ')} - الإجمالي ${ts.join(' + ')}';
+  if (unclear.isNotEmpty || cs.isEmpty) {
+    return BatchMergeRead(null, null, cs.length, detail, unclear.isEmpty ? [for (var i = 0; i < rs.length; i++) i + 1] : unclear);
+  }
+  var n = 0, cents = 0;
+  for (var i = 0; i < cs.length; i++) {
+    n += int.parse(cs[i]);
+    cents += (double.parse(ts[i]) * 100).round();
+  }
+  return BatchMergeRead('$n', (cents / 100).toStringAsFixed(2), cs.length, detail, const []);
+}
+
+/// ملاحظة الشاشة لما يكون في أكتر من صورة باتش (نفس صياغة قراءة كذا ورقة في صورة واحدة).
+String batchMergeNote(BatchMergeRead m) {
+  if (m.unclear.isNotEmpty) {
+    return 'الباتش رقم ${m.unclear.join('، ')} مش واضح في الصورة — اكتب الأرقام بإيدك وراجعهم من الصورة';
+  }
+  return 'اتقرا ${m.slips} أوراق باتش في الصورة واتجمعوا (${m.detail}). راجع القيم قبل الإرسال';
+}
+
+/// تنبيهات بين الباتشات وبعض (تنبيه بس، مبيمنعش الإرسال):
+/// نفس رقم الباتش متصور مرتين، ماكينات مختلفة، تواريخ مختلفة.
+List<String> batchMergeWarnings(List<BatchOcr?> rs) {
+  final w = <String>[];
+  final seen = <String, List<int>>{};
+  for (var i = 0; i < rs.length; i++) {
+    final r = rs[i];
+    if (r == null) continue;
+    for (final no in r.batchNos) {
+      seen.putIfAbsent(no, () => []).add(i + 1);
+    }
+  }
+  seen.forEach((no, at) {
+    if (at.length > 1) w.add('نفس الباتش (رقم $no) متصور مرتين: باتش ${at.join(' و ')}');
+  });
+  final tidSets = <int, Set<String>>{};
+  for (var i = 0; i < rs.length; i++) {
+    final t = {for (final x in rs[i]?.tids ?? const <String>[]) if (x.startsWith('50')) x};
+    if (t.isNotEmpty) tidSets[i + 1] = t;
+  }
+  var diffTid = false;
+  final ks = tidSets.keys.toList();
+  for (var a = 0; a < ks.length && !diffTid; a++) {
+    for (var b = a + 1; b < ks.length; b++) {
+      if (tidSets[ks[a]]!.intersection(tidSets[ks[b]]!).isEmpty) {
+        diffTid = true;
+        break;
+      }
+    }
+  }
+  if (diffTid) {
+    w.add('الباتشات من ماكينات مختلفة (${[for (final k in ks) 'باتش $k: ${tidSets[k]!.join('/')}'].join('، ')})');
+  }
+  final dates = <int, String>{
+    for (var i = 0; i < rs.length; i++)
+      if (rs[i]?.receiptDate != null) i + 1: rs[i]!.receiptDate!,
+  };
+  if (dates.values.toSet().length > 1) {
+    w.add('تواريخ الباتشات مختلفة (${[for (final e in dates.entries) 'باتش ${e.key}: ${e.value}'].join('، ')})');
+  }
+  return w;
+}
+
+/// ترتيب تلقائي برقم الباتش (أصغر رقم الأول). null = مش كل الباتشات رقمها اتقرا (نسيب الترتيب).
+List<int>? batchMergeOrder(List<BatchOcr?> rs) {
+  final keys = <int>[];
+  for (final r in rs) {
+    final nos = r?.batchNos ?? const <String>[];
+    if (nos.isEmpty) return null;
+    keys.add(nos.map(int.parse).reduce(math.min));
+  }
+  final idx = [for (var i = 0; i < rs.length; i++) i];
+  idx.sort((a, b) {
+    final c = keys[a].compareTo(keys[b]);
+    return c != 0 ? c : a.compareTo(b);
+  });
+  return idx;
+}
+
+/// تحذيرات كل صورة باتش (نفس تحذيرات الباتش العادي) متجمّعة: نفس الرسالة لكذا باتش بتظهر مرة واحدة.
+List<String> groupPartWarnings(List<List<String>> per) {
+  final order = <String>[];
+  final at = <String, List<int>>{};
+  for (var i = 0; i < per.length; i++) {
+    for (final m in per[i]) {
+      if (!at.containsKey(m)) order.add(m);
+      at.putIfAbsent(m, () => []).add(i + 1);
+    }
+  }
+  return [for (final m in order) 'باتش ${at[m]!.join('، ')}: $m'];
+}
+// <<< BATCHPARTS
 
 String batchCaption(Session s, BatchInfo i) => [
       'الاسم: ${s.name}',
@@ -6449,8 +6775,17 @@ class _BatchInfoPanel extends StatefulWidget {
   final String img;
   final Session session;
   final ValueNotifier<bool> sysReady;
+  /// صور الباتشات لوحدها لما يكون في أكتر من باتش (كل صورة بتتقرا لوحدها وبعدين بتتجمع). فاضية = باتش واحد.
+  final List<String> parts;
+  final void Function(List<BatchOcr?> reads)? onPartsRead;
   const _BatchInfoPanel(
-      {super.key, required this.init, required this.img, required this.session, required this.sysReady});
+      {super.key,
+      required this.init,
+      required this.img,
+      required this.session,
+      required this.sysReady,
+      this.parts = const [],
+      this.onPartsRead});
   @override
   State<_BatchInfoPanel> createState() => _BatchInfoPanelState();
 }
@@ -6580,7 +6915,51 @@ class _BatchInfoPanelState extends State<_BatchInfoPanel> {
     });
   }
 
+  /// قراءة كل صورة باتش متخزنة بالمسار (المسار بيتغيّر مع أي تعديل، فمفيش قراءة قديمة بتترجع غلط).
+  static final Map<String, BatchOcr> _partReads = {};
+
+  /// أكتر من باتش: كل صورة بتتقرا لوحدها بنفس قراءة الباتش العادية (لو فيها كذا ورقة بتتقسم وتتجمع جواها)،
+  /// وبعدين المجموع. كله أو مفيش: أي باتش مش واضح ← العدد والإجمالي يفضلوا فاضيين.
+  Future<void> _ocrParts() async {
+    final parts = widget.parts;
+    final rs = <BatchOcr?>[];
+    for (final f in parts) {
+      var r = _partReads[f];
+      if (r == null) {
+        try {
+          r = await readBatchInfo(f).timeout(const Duration(seconds: 25));
+          if (_partReads.length > 40) _partReads.remove(_partReads.keys.first);
+          _partReads[f] = r;
+        } catch (e) {
+          AppLog.i('batch part ocr failed: $e');
+        }
+      }
+      rs.add(r);
+      if (!mounted) return;
+    }
+    final m = combineBatchPhotos(rs);
+    final ws = <String>[
+      ...groupPartWarnings([for (final r in rs) r == null ? const <String>[] : batchOcrWarnings(r, widget.session)]),
+      ...batchMergeWarnings(rs),
+    ];
+    AppLog.i('batch parts ocr ${parts.length} photos ${m.slips} slips ${m.count} / ${m.total} unclear=${m.unclear}');
+    if (ws.isNotEmpty) HapticFeedback.vibrate();
+    widget.onPartsRead?.call(rs);
+    setState(() {
+      reading = false;
+      alerts = ws;
+      if (!d1) c1.text = m.count ?? '';
+      if (!d4) c4.text = m.total ?? '';
+      note = batchMergeNote(m);
+      if (_restored) {
+        note = 'الأرقام اللي كتبتها قبل كده اترجعت. راجعها قبل الإرسال'
+            '${m.count != null ? ' (المجموع المقروء من الباتشات: ${m.count} معاملة - ${m.total})' : ''}';
+      }
+    });
+  }
+
   Future<void> _ocr() async {
+    if (widget.parts.length >= 2) return _ocrParts();
     BatchOcr? r;
     try {
       r = await readBatchInfo(widget.img).timeout(const Duration(seconds: 25));
@@ -6882,7 +7261,24 @@ class _BatchScreenState extends State<BatchScreen> {
     final cur = await Store.batchImg();
     if (!mounted) return;
     if (cur != null && !widget.fresh) {
-      await _show(cur);
+      final ps = await Store.batchParts();
+      if (ps.length >= 2) {
+        parts = ps;
+        await _show(cur);
+      } else {
+        if (ps.isNotEmpty) await Store.setBatchParts(const []);
+        await _show(cur);
+      }
+      // صورة «ضيف باتش» من المعرض رجعت بعد ما أندرويد قفل التطبيق
+      final lostAdd = await takeLostPick('batchadd');
+      if (lostAdd != null && mounted && img != null) {
+        final saved = await _persistPart(lostAdd);
+        if (saved != null && mounted) {
+          _lastScanManual = true;
+          final out = await _editPart(saved, tab: 2);
+          if (out != null && out != kRetake && mounted) await _addPartPath(out);
+        }
+      }
     } else {
       _capture();
     }
@@ -7107,6 +7503,376 @@ class _BatchScreenState extends State<BatchScreen> {
       ),
     );
     if (mounted && img == null) Navigator.pop(context);
+  }
+
+
+  // =================== باتشات كتير في صورة واحدة ===================
+  /// صور الباتشات لوحدها (بالترتيب) لما يكون في أكتر من باتش. فاضية = باتش واحد (الشاشة زي الأول بالظبط).
+  List<String> parts = [];
+  List<BatchOcr?> _partOcr = const [];
+
+  double get _tagRatio {
+    final t = tag;
+    return t == null || t.w <= 0 ? 0.3 : t.h / t.w;
+  }
+
+  /// نتيجة قراءة كل باتش (من اللوحة): للكروت، وللترتيب التلقائي برقم الباتش.
+  void _onPartsRead(List<BatchOcr?> rs) {
+    if (!mounted || rs.length != parts.length) return;
+    setState(() => _partOcr = rs);
+    unawaited(() async {
+      if (await Store.batchPartsManual() || busy || !mounted) return;
+      final ord = batchMergeOrder(rs);
+      if (ord == null) return;
+      var same = true;
+      for (var i = 0; i < ord.length; i++) {
+        if (ord[i] != i) same = false;
+      }
+      if (same) return;
+      final cur = List.of(parts);
+      if (cur.length != ord.length) return;
+      await _applyParts([for (final i in ord) cur[i]]);
+    }());
+  }
+
+  /// بيحفظ القايمة: باتش واحد ← صورته هي صورة الباتش، أكتر ← صورة مجمّعة جديدة.
+  Future<bool> _applyParts(List<String> list, {bool? manualOrder}) async {
+    if (list.isEmpty) return false;
+    setState(() => busy = true);
+    Store.working++;
+    try {
+      await _flushPos();
+      if (list.length < 2) {
+        final one = list.single;
+        await Store.setBatchParts(const []);
+        await Store.setBatchComposite(one);
+        parts = [];
+        _partOcr = const [];
+        await _show(one);
+      } else {
+        final (comp, _) = await buildBatchComposite(list, tagRatio: _tagRatio);
+        if (noTag) await Store.setNoTag(comp, true);
+        await Store.setBatchParts(list, manualOrder: manualOrder);
+        await Store.setBatchComposite(comp);
+        parts = List.of(list);
+        _partOcr = const [];
+        await _show(comp);
+      }
+      return true;
+    } catch (e) {
+      if (mounted) snack(context, 'تعذر دمج الباتشات: ${errText(e)}');
+      return false;
+    } finally {
+      Store.working--;
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  /// صورة باتش جديدة (من الكاميرا أو المعرض) بتتحفظ بنفس إعدادات صورة الباتش (من غير ما تبقى صورة الباتش الحالية).
+  Future<String?> _persistPart(String src, {bool keepOriginal = false}) async {
+    try {
+      return await persistImage(src, 'batch_${DateTime.now().microsecondsSinceEpoch}.jpg',
+          filter: ScanFilter.adaptive, applyNow: false, keepOriginal: keepOriginal,
+          profile: ImageQualityProfile.batch);
+    } catch (e) {
+      if (mounted) snack(context, 'حصل خطأ: ${errText(e)}');
+      return null;
+    }
+  }
+
+  /// نفس شاشة التعديل (القص والفلتر) بتاعة صورة الباتش. بيرجّع الصورة بعد التعديل،
+  /// أو kRetake، أو null لو الموظف خرج (صورة جديدة: بيتطبق عليها الفلتر وتتاخد زي ما هي).
+  Future<String?> _editPart(String path, {int tab = 2, bool fromCam = false, bool isNew = true}) async {
+    final out = await Navigator.push<String>(
+      context,
+      PageRouteBuilder<String>(
+        transitionDuration: const Duration(milliseconds: 110),
+        reverseTransitionDuration: const Duration(milliseconds: 100),
+        pageBuilder: (_, _, _) =>
+            EditorPage(path: path, prefix: 'batch_', initialTab: tab, canRetake: fromCam),
+        transitionsBuilder: (_, a, _, child) => FadeTransition(opacity: a, child: child),
+      ),
+    );
+    if (out == kRetake) return kRetake;
+    if (out == null) {
+      if (!isNew) return null;
+      await _ensureBatchFiltered(path);
+      return path;
+    }
+    if (out != path && isNew) await Store.del(path); // نسخة مؤقتة لسه محدش شافها
+    return out;
+  }
+
+  /// صورة باتش جديدة كاملة: تصوير/معرض ← القص والفلتر. null = اتلغى.
+  Future<String?> _newPart(bool camera) async {
+    while (mounted) {
+      String? raw;
+      var manual = true, keepOrig = false;
+      if (camera) {
+        final engine = await Store.scanEngine();
+        final perf = await Store.perfMode();
+        if (!mounted) return null;
+        if (engine >= 1 && !_scannerFailed && perf != PerfMode.lite) {
+          final paths = await scanImages(context, 1, camFallback: true);
+          if (paths.isNotEmpty) {
+            raw = paths.first;
+            manual = _lastScanManual;
+            keepOrig = !manual;
+          } else if (!_scannerFailed) {
+            return null;
+          }
+        }
+        if (raw == null) {
+          if (!mounted || !await ensureCamera(context) || !mounted) return null;
+          String? shot;
+          await Navigator.push<void>(
+            context,
+            MaterialPageRoute(
+              builder: (_) => A2RCameraScreen(
+                title: 'باتش تاني',
+                single: true,
+                onShot: (p) async {
+                  shot = await _persistPart(p);
+                  return shot == null ? null : const A2RCamState(close: true);
+                },
+              ),
+            ),
+          );
+          if (shot == null || !mounted) return null;
+          _lastScanManual = true;
+          final out = await _editPart(shot!, tab: 2, fromCam: true);
+          if (out == kRetake) {
+            await Store.del(shot!);
+            continue;
+          }
+          return out;
+        }
+      } else {
+        XFile? x;
+        await markPickTarget('batchadd');
+        try {
+          x = await ImagePicker().pickImage(source: ImageSource.gallery);
+        } catch (e, st) {
+          AppLog.e('batch.addGallery', e, st);
+          if (mounted) snack(context, 'تعذر فتح المعرض');
+          return null;
+        } finally {
+          await clearPickTarget();
+        }
+        if (x == null || !mounted) return null;
+        raw = x.path;
+      }
+      final saved = await _persistPart(raw, keepOriginal: keepOrig);
+      if (saved == null || !mounted) return null;
+      _lastScanManual = manual;
+      final out = await _editPart(saved, tab: camera && !manual ? 2 : (camera ? 0 : 2), fromCam: camera);
+      if (out == kRetake) {
+        await Store.del(saved);
+        continue;
+      }
+      return out;
+    }
+    return null;
+  }
+
+  /// «ضيف باتش»: الباتش التاني بيعدي على القص والفلتر وبعدين بيظهر جنب الأول في نفس الصورة.
+  Future<void> _addBatch(bool camera) async {
+    if (img == null) {
+      await _retake(camera ? _capture : _gallery); // لسه مفيش باتش: نفس التصوير العادي
+      return;
+    }
+    final np = await _newPart(camera);
+    if (np == null || !mounted) return;
+    await _addPartPath(np);
+  }
+
+  Future<void> _addPartPath(String np) async {
+    final base = parts.length >= 2 ? List.of(parts) : <String>[img!];
+    final ok = await _applyParts([...base, np]);
+    if (ok && mounted) {
+      unawaited(qualityWarning(np).then((w) {
+        if (w != null && mounted) snack(context, 'الباتش ${parts.length}: $w');
+      }));
+    } else if (!ok) {
+      await Store.archivePath(np); // الصورة متضيعش
+    }
+  }
+
+  /// باتش واحد: «صوّر تاني» بيبدّل الصورة زي زرار الكاميرا/المعرض القديم بالظبط.
+  Future<void> _replaceSingle() async {
+    final src = await _askSource('صوّر الباتش تاني');
+    if (src == null || !mounted) return;
+    await _retake(src ? _capture : _gallery);
+  }
+
+  Future<bool?> _askSource(String title) => showModalBottomSheet<bool>(
+        context: context,
+        showDragHandle: true,
+        builder: (c) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: SafeArea(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              Text(title, style: const TextStyle(fontWeight: FontWeight.bold)),
+              ListTile(
+                  leading: const Icon(Icons.photo_camera_rounded),
+                  title: const Text('الكاميرا'),
+                  onTap: () => Navigator.pop(c, true)),
+              ListTile(
+                  leading: const Icon(Icons.photo_library_rounded),
+                  title: const Text('المعرض'),
+                  onTap: () => Navigator.pop(c, false)),
+            ]),
+          ),
+        ),
+      );
+
+  String _partNo(int i) {
+    final r = i < _partOcr.length ? _partOcr[i] : null;
+    return r == null || r.batchNos.isEmpty ? '' : r.batchNos.join(' + ');
+  }
+
+  /// قايمة الباتش: صوّر تاني / بدّل من المعرض / تعديل / حرّك / شيل.
+  Future<void> _partMenu(int i) async {
+    final n = parts.length;
+    final no = _partNo(i);
+    final act = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (c) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            Text('باتش ${i + 1}${no.isEmpty ? '' : ' • $no'}', style: const TextStyle(fontWeight: FontWeight.bold)),
+            ListTile(leading: const Icon(Icons.photo_camera_rounded), title: const Text('صوّر تاني'), onTap: () => Navigator.pop(c, 'cam')),
+            ListTile(leading: const Icon(Icons.photo_library_rounded), title: const Text('بدّل من المعرض'), onTap: () => Navigator.pop(c, 'gal')),
+            ListTile(leading: const Icon(Icons.crop_rounded), title: const Text('تعديل (قص وفلتر)'), onTap: () => Navigator.pop(c, 'edit')),
+            if (i > 0)
+              ListTile(leading: const Icon(Icons.arrow_back_rounded), title: const Text('حرّكه قبل اللي قبله'), onTap: () => Navigator.pop(c, 'prev')),
+            if (i < n - 1)
+              ListTile(leading: const Icon(Icons.arrow_forward_rounded), title: const Text('حرّكه بعد اللي بعده'), onTap: () => Navigator.pop(c, 'next')),
+            ListTile(
+                leading: const Icon(Icons.close_rounded, color: Colors.redAccent),
+                title: const Text('شيل الباتش ده', style: TextStyle(color: Colors.redAccent)),
+                onTap: () => Navigator.pop(c, 'del')),
+          ]),
+        ),
+      ),
+    );
+    if (act == null || !mounted || i >= parts.length) return;
+    final cur = List.of(parts);
+    switch (act) {
+      case 'cam':
+      case 'gal':
+        final np = await _newPart(act == 'cam');
+        if (np == null || !mounted) return;
+        final old = cur[i];
+        cur[i] = np;
+        if (await _applyParts(cur)) {
+          await Store.archivePath(old); // القديمة للأرشيف (المسح يدوي بس)
+        } else {
+          await Store.archivePath(np);
+        }
+      case 'edit':
+        final old = cur[i];
+        final out = await _editPart(old, tab: 0, isNew: false);
+        if (out == null || out == kRetake || out == old || !mounted) return;
+        cur[i] = out;
+        if (await _applyParts(cur)) {
+          await Store.del(old); // نفس اللي بيحصل في تعديل صورة الباتش العادية
+        }
+      case 'prev':
+      case 'next':
+        final j = act == 'prev' ? i - 1 : i + 1;
+        final t = cur[i];
+        cur[i] = cur[j];
+        cur[j] = t;
+        await _applyParts(cur, manualOrder: true);
+      case 'del':
+        final go = await askYesNo(context, 'شيل الباتش؟',
+            'باتش ${i + 1}${no.isEmpty ? '' : ' (رقم $no)'} هيتشال من الصورة (صورته بتروح الأرشيف).',
+            yes: 'شيله', no: 'لا');
+        if (!go || !mounted) return;
+        final old = cur.removeAt(i);
+        if (await _applyParts(cur)) await Store.archivePath(old);
+    }
+  }
+
+  /// شريط الباتشات تحت الصورة: بيظهر بس لما يبقى في أكتر من باتش.
+  Widget _partsStrip() {
+    final cs = Theme.of(context).colorScheme;
+    Widget card(int i) {
+      final r = i < _partOcr.length ? _partOcr[i] : null;
+      final read = _partOcr.length == parts.length;
+      final no = _partNo(i);
+      final ok = r != null && r.count != null && r.total != null && r.missing == 0;
+      return Padding(
+        padding: const EdgeInsets.only(left: 8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: busy ? null : () => _partMenu(i),
+          child: Container(
+            width: 118,
+            padding: const EdgeInsets.all(5),
+            decoration: BoxDecoration(
+              border: Border.all(color: cs.primary.withAlpha(170), width: 1.4),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: Image.file(File(parts[i]),
+                    height: 46, width: 40, fit: BoxFit.cover, alignment: Alignment.topCenter, cacheWidth: 120,
+                    errorBuilder: (_, _, _) => const SizedBox(height: 46, width: 40)),
+              ),
+              const SizedBox(height: 2),
+              Text('باتش ${i + 1}${no.isEmpty ? '' : ' • $no'}',
+                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+              Text(
+                  !read
+                      ? 'بيقرا...'
+                      : ok
+                          ? '${r.count} • ${r.total} ✓'
+                          : 'مش واضح',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: !read ? Colors.grey : (ok ? Colors.green : Colors.orange))),
+            ]),
+          ),
+        ),
+      );
+    }
+
+    return SizedBox(
+      height: 92,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.fromLTRB(4, 2, 12, 6),
+        children: [
+          for (var i = 0; i < parts.length; i++) card(i),
+          InkWell(
+            borderRadius: BorderRadius.circular(12),
+            onTap: busy
+                ? null
+                : () async {
+                    final src = await _askSource('ضيف باتش تاني');
+                    if (src != null && mounted) await _addBatch(src);
+                  },
+            child: Container(
+              width: 92,
+              decoration: BoxDecoration(
+                border: Border.all(color: cs.primary.withAlpha(150), width: 1.2, style: BorderStyle.solid),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                Icon(Icons.add_rounded, color: cs.primary),
+                Text('باتش تاني', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: cs.primary)),
+              ]),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Timer? _saveT;
@@ -7350,14 +8116,15 @@ class _BatchScreenState extends State<BatchScreen> {
     final ready = img != null && tag != null && pos != null && aspect != null && _binit != null;
     return Scaffold(
       appBar: AppBar(title: const Text('الباتش'), toolbarHeight: 52, actions: [
+        // ضيف باتش: الباتش الجديد بيعدي على القص والفلتر وبعدين بيظهر جنب اللي قبله في نفس الصورة
         IconButton(
-            tooltip: 'تصوير',
+            tooltip: 'ضيف باتش',
             icon: const Icon(Icons.add_a_photo_rounded),
-            onPressed: busy ? null : () => _retake(_capture)),
+            onPressed: busy ? null : () => _addBatch(true)),
         IconButton(
-            tooltip: 'معرض',
-            icon: const Icon(Icons.photo_library_rounded),
-            onPressed: busy ? null : () => _retake(_gallery)),
+            tooltip: 'ضيف باتش من المعرض',
+            icon: const Icon(Icons.add_photo_alternate_rounded),
+            onPressed: busy ? null : () => _addBatch(false)),
         if (img != null)
           IconButton(
               tooltip: 'استخراج النص',
@@ -7405,8 +8172,12 @@ class _BatchScreenState extends State<BatchScreen> {
                     scrollDirection: Axis.horizontal,
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     children: [
-                      _pill(Icons.crop_rounded, 'تعديل', busy ? null : _edit),
-                      const SizedBox(width: 6),
+                      if (parts.length < 2) ...[
+                        _pill(Icons.crop_rounded, 'تعديل', busy ? null : _edit),
+                        const SizedBox(width: 6),
+                        _pill(Icons.camera_alt_rounded, 'صوّر تاني', busy ? null : _replaceSingle),
+                        const SizedBox(width: 6),
+                      ],
                       ListenableBuilder(
                         listenable: _viewTc,
                         builder: (_, __) {
@@ -7451,6 +8222,7 @@ class _BatchScreenState extends State<BatchScreen> {
                   child: SingleChildScrollView(
                     keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
                     child: Column(children: [
+                      if (parts.length >= 2) _partsStrip(),
                       KeyedSubtree(
                         key: ValueKey(img),
                         child: _BatchInfoPanel(
@@ -7458,7 +8230,9 @@ class _BatchScreenState extends State<BatchScreen> {
                             init: _binit!,
                             img: img!,
                             session: widget.session,
-                            sysReady: _sysReady),
+                            sysReady: _sysReady,
+                            parts: parts.length >= 2 ? List.of(parts) : const [],
+                            onPartsRead: _onPartsRead),
                       ),
                       _sizeRow(),
                     ]),
