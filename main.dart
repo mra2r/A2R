@@ -1758,11 +1758,60 @@ Uint8List _rgbaToBmp(Map<String, dynamic> a) {
   return bmp;
 }
 
+/// عدد الصفوف البيضا الفاضية تحت الورقة في صورة باتش (RGBA صغيرة). بنقف عند أول صف فيه كتابة/ألوان.
+/// صف «فاضي» = تقريباً كله أبيض (أقل من 0.6% بكسلات غامقة). أقصى حاجة 35% من الطول، وبنسيب هامش صغير.
+int batchWhiteBottomRows(Uint8List px, int w, int h) {
+  if (w <= 0 || h <= 0 || px.length < w * h * 4) return 0;
+  final maxDark = math.max(1, (w * 0.006).round());
+  var rows = 0;
+  for (var y = h - 1; y >= 0; y--) {
+    var dark = 0;
+    var o = y * w * 4;
+    for (var x = 0; x < w; x++, o += 4) {
+      final m = math.min(px[o], math.min(px[o + 1], px[o + 2]));
+      if (m < 190) dark++;
+    }
+    if (dark > maxDark) break;
+    rows++;
+  }
+  final keepMargin = (h * 0.015).ceil();
+  rows = math.max(0, rows - keepMargin);
+  return math.min(rows, (h * 0.35).floor());
+}
+
+/// نسبة الطول اللي بنحتفظ بيها من كل صورة باتش (من فوق) بعد شيل الأبيض الفاضي تحت الورقة.
+Future<double> _batchKeepFrac(String path) async {
+  try {
+    final bytes = await File(path).readAsBytes();
+    final codec = await ui.instantiateImageCodec(bytes, targetWidth: 160);
+    final fr = await codec.getNextFrame();
+    codec.dispose();
+    final im = fr.image;
+    try {
+      final bd = await im.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (bd == null) return 1;
+      final cut = batchWhiteBottomRows(_bytesOf(bd), im.width, im.height);
+      if (im.height <= 0) return 1;
+      return ((im.height - cut) / im.height).clamp(0.65, 1.0).toDouble();
+    } finally {
+      im.dispose();
+    }
+  } catch (e) {
+    AppLog.i('batch keepFrac failed: $e');
+    return 1;
+  }
+}
+
 Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {double tagRatio = 0}) async {
   final sizes = <(int, int)>[];
+  final keep = <double>[];
   for (final f in parts) {
     final s = await imageSize(await File(f).readAsBytes());
-    sizes.add((s.w, s.h));
+    // الأبيض الفاضي تحت الورقة بيتشال من الصورة المجمّعة بس (صورة الباتش نفسها مش بتتغير)،
+    // علشان الورقة (البيانات) تقعد تحت الباتشات على طول من غير مساحة فاضية كبيرة.
+    final k = await _batchKeepFrac(f);
+    keep.add(k);
+    sizes.add((s.w, math.max(1, (s.h * k).round())));
   }
   Object? last;
   final lite = await Store.perfMode() == PerfMode.lite; // الموبايلات الضعيفة: من الأول أصغر
@@ -1773,7 +1822,8 @@ Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {doub
       final canvas = Uint8List(l.w * l.h * 4)..fillRange(0, l.w * l.h * 4, 255);
       for (var i = 0; i < parts.length; i++) {
         final t = l.tiles[i];
-        final codec = await ui.instantiateImageCodec(await File(parts[i]).readAsBytes(), targetWidth: t.w, targetHeight: t.h);
+        final fullH = math.max(t.h, (t.h / keep[i]).round()); // الصورة كاملة، وبننسخ الجزء اللي فوق بس
+        final codec = await ui.instantiateImageCodec(await File(parts[i]).readAsBytes(), targetWidth: t.w, targetHeight: fullH);
         final fr = await codec.getNextFrame();
         codec.dispose();
         final im = fr.image;
@@ -1781,7 +1831,7 @@ Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {doub
           final bd = await im.toByteData(format: ui.ImageByteFormat.rawRgba);
           if (bd == null) throw Exception('تعذر دمج الباتشات');
           final px = _bytesOf(bd);
-          final iw = im.width, ih = math.min(im.height, l.h - t.y);
+          final iw = im.width, ih = math.min(math.min(im.height, t.h), l.h - t.y);
           final cw = math.min(iw, l.w - t.x);
           for (var y = 0; y < ih; y++) {
             canvas.setRange(((t.y + y) * l.w + t.x) * 4, ((t.y + y) * l.w + t.x + cw) * 4, px, y * iw * 4);
@@ -7154,32 +7204,7 @@ class _BatchInfoPanelState extends State<_BatchInfoPanel> {
             _f(c2, 'القروش الفاصلة', selectAll: true, onEdit: _saveSoon),
             _f(c3, 'المعاملات المجمعة', selectAll: true, onEdit: _saveSoon),
           ]),
-          const SizedBox(height: 6),
-          Row(children: [
-            Expanded(
-                child: OutlinedButton.icon(
-              onPressed: sysBusy ? null : () => _pickSystem(ImageSource.camera),
-              icon: const Icon(Icons.add_a_photo_rounded, size: 16),
-              label: const FittedBox(fit: BoxFit.scaleDown, child: Text('صوّر السيستم', maxLines: 1, style: TextStyle(fontSize: 12.5))),
-              style: kSysBtn,
-            )),
-            const SizedBox(width: 6),
-            Expanded(
-                child: OutlinedButton.icon(
-              onPressed: sysBusy ? null : () => _pickSystem(ImageSource.gallery),
-              icon: const Icon(Icons.photo_library_rounded, size: 16),
-              label: const FittedBox(fit: BoxFit.scaleDown, child: Text('معرض', maxLines: 1, style: TextStyle(fontSize: 12.5))),
-              style: kSysBtn,
-            )),
-            const SizedBox(width: 6),
-            Expanded(
-                child: OutlinedButton.icon(
-              onPressed: sysImg == null || sysBusy ? null : _previewSystem,
-              icon: const Icon(Icons.visibility_rounded, size: 16),
-              label: FittedBox(fit: BoxFit.scaleDown, child: Text(sysImg == null ? 'معاينة' : '✓ معاينة', maxLines: 1, style: const TextStyle(fontSize: 12.5))),
-              style: kSysBtn,
-            )),
-          ]),
+          // أزرار السيستم (صوّر / معرض / معاينة) بقت زرار واحد «السيستم» في الصف اللي تحت جنب «ضيف باتش»
           if (sysWarn != null)
             InkWell(
               onTap: () => setState(() => sysWarnOpen = !sysWarnOpen),
@@ -7587,7 +7612,13 @@ class _BatchScreenState extends State<BatchScreen> {
         _partOcr = const [];
         await _show(one);
       } else {
+        final sp = await SharedPreferences.getInstance();
+        final hadWhole = img != null && sp.getString('batchWholeEdit') == img;
         final (comp, _) = await buildBatchComposite(list, tagRatio: _tagRatio);
+        if (hadWhole) {
+          await sp.remove('batchWholeEdit');
+          if (mounted) snack(context, 'الصورة اتعملت من جديد بالباتشات — ظبط «اظبط الصورة» اتشال، اعمله تاني لو محتاج');
+        }
         if (noTag) await Store.setNoTag(comp, true);
         await Store.setBatchParts(list, manualOrder: manualOrder);
         await Store.setBatchComposite(comp);
@@ -7988,7 +8019,7 @@ class _BatchScreenState extends State<BatchScreen> {
   }
 
   /// تعديل: قص بزوايا حرة وتدوير وفلاتر للصورة الحالية.
-  Future<bool> _edit({int tab = 0, bool fromCam = false, String? path}) async {
+  Future<bool> _edit({int tab = 0, bool fromCam = false, String? path, TagPos? keepPos}) async {
     final cur = path ?? img;
     if (cur == null) return false;
     final out = await Navigator.push<String>(
@@ -8006,6 +8037,7 @@ class _BatchScreenState extends State<BatchScreen> {
     setState(() => busy = true);
     try {
       if (noTag) await Store.setNoTag(out, true); // الاختيار يفضل بعد التعديل
+      if (keepPos != null && await Store.pos(out) == null) await Store.setPosFor(out, keepPos); // الورقة تفضل مكانها
       await Store.setBatchImg(out); // بتمسح القديمة
       await _show(out);
     } catch (e) {
@@ -8035,7 +8067,7 @@ class _BatchScreenState extends State<BatchScreen> {
     }
   }
 
-  /// شريط حجم الورقة ظاهر دايماً تحت أزرار السيستم (نفس تحكم شيت «الورقة»، والسحب/القرصة على الورقة شغالين).
+  /// شريط حجم الورقة ظاهر دايماً تحت الصورة على طول (نفس تحكم شيت «الورقة»، والسحب/القرصة على الورقة شغالين).
   Widget _sizeRow() {
     final p = pos!;
     final pct = (p.s * 100).round();
@@ -8140,6 +8172,114 @@ class _BatchScreenState extends State<BatchScreen> {
     );
   }
 
+  /// الصف اللي فوق «إرسال»: «ضيف باتش» (مليان، مختلف) + «السيستم ▾» + «اظبط الصورة».
+  Widget _actionsRow(bool sysOk) {
+    Widget lbl(IconData i, String t) => Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(i, size: 22),
+          const SizedBox(height: 2),
+          FittedBox(fit: BoxFit.scaleDown, child: Text(t, maxLines: 1, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.bold))),
+        ]);
+    final shape = RoundedRectangleBorder(borderRadius: BorderRadius.circular(14));
+    const pad = EdgeInsets.symmetric(horizontal: 4, vertical: 6);
+    return SizedBox(
+      height: 62,
+      child: Row(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Expanded(
+            child: FilledButton(
+          style: FilledButton.styleFrom(padding: pad, shape: shape),
+          onPressed: busy ? null : _addBatchAsk,
+          child: lbl(Icons.add_circle_rounded, 'ضيف باتش'),
+        )),
+        const SizedBox(width: 8),
+        Expanded(
+            child: OutlinedButton(
+          style: OutlinedButton.styleFrom(padding: pad, shape: shape, side: BorderSide(color: Theme.of(context).colorScheme.primary, width: 1.4)),
+          onPressed: busy ? null : _systemSheet,
+          child: lbl(sysOk ? Icons.check_circle_rounded : Icons.photo_camera_rounded, sysOk ? 'السيستم ✓ ▾' : 'السيستم ▾'),
+        )),
+        const SizedBox(width: 8),
+        Expanded(
+            child: OutlinedButton(
+          style: OutlinedButton.styleFrom(padding: pad, shape: shape, side: BorderSide(color: Theme.of(context).colorScheme.primary, width: 1.4)),
+          onPressed: busy ? null : _adjustWhole,
+          child: lbl(Icons.tune_rounded, 'اظبط الصورة'),
+        )),
+      ]),
+    );
+  }
+
+  /// «ضيف باتش»: الكاميرا ولا المعرض، وبعدها نفس خطوات القص والفلتر.
+  Future<void> _addBatchAsk() async {
+    final src = await _askSource('ضيف باتش');
+    if (src == null || !mounted) return;
+    await _addBatch(src);
+  }
+
+  /// «السيستم»: زرار واحد فيه صوّر / معرض / معاينة (نفس شغل الأزرار القديمة بالظبط).
+  Future<void> _systemSheet() async {
+    final panel = _panelKey.currentState;
+    if (panel == null) return;
+    final has = panel.sysImg != null;
+    final act = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (c) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: SafeArea(
+          child: Column(mainAxisSize: MainAxisSize.min, children: [
+            const Text('السيستم', style: TextStyle(fontWeight: FontWeight.bold)),
+            ListTile(
+                leading: const Icon(Icons.add_a_photo_rounded),
+                title: Text(has ? 'صوّر السيستم تاني' : 'صوّر السيستم'),
+                onTap: () => Navigator.pop(c, 'cam')),
+            ListTile(
+                leading: const Icon(Icons.photo_library_rounded),
+                title: const Text('من المعرض'),
+                onTap: () => Navigator.pop(c, 'gal')),
+            ListTile(
+                enabled: has,
+                leading: const Icon(Icons.visibility_rounded),
+                title: Text(has ? '✓ معاينة صورة السيستم' : 'معاينة صورة السيستم'),
+                subtitle: has ? null : const Text('لسه مفيش صورة سيستم', style: TextStyle(fontSize: 11.5)),
+                onTap: has ? () => Navigator.pop(c, 'view') : null),
+          ]),
+        ),
+      ),
+    );
+    if (act == null || !mounted) return;
+    final p = _panelKey.currentState;
+    if (p == null) return;
+    switch (act) {
+      case 'cam':
+        await p._pickSystem(ImageSource.camera);
+      case 'gal':
+        await p._pickSystem(ImageSource.gallery);
+      case 'view':
+        p._previewSystem();
+    }
+  }
+
+  /// «اظبط الصورة»: شاشة التعديل (قص الأطراف، لف، فلتر، إضاءة/تباين/حدة، رجوع للأصل) على الصورة كلها.
+  /// باتش واحد = نفس «تعديل». أكتر من باتش = على الصورة المجمّعة كلها مرة واحدة (فلتر واحد لكل الباتشات).
+  Future<void> _adjustWhole() async {
+    final cur = img;
+    if (cur == null) return;
+    if (parts.length < 2) {
+      await _edit(tab: 0);
+      return;
+    }
+    // الصورة المجمّعة متركّبة من صور متفلترة خلاص: بتبدأ من «أصلي» (من غير فلتر تلقائي فوق الفلتر)
+    // ومن غير تحديد تلقائي للورقة (علشان القص مايمسكش باتش واحد بس).
+    if (await Store.editOf(cur) == null) await Store.setEdit(cur, const EditParams());
+    _lastScanManual = false;
+    final keepPos = pos;
+    if (!mounted) return;
+    await _edit(tab: 0, keepPos: keepPos);
+    if (img != null && img != cur) {
+      (await SharedPreferences.getInstance()).setString('batchWholeEdit', img!);
+    }
+  }
+
   Widget _pill(IconData i, String t, VoidCallback? f) => OutlinedButton.icon(
         onPressed: f,
         icon: Icon(i, size: 16),
@@ -8153,15 +8293,7 @@ class _BatchScreenState extends State<BatchScreen> {
     final ready = img != null && tag != null && pos != null && aspect != null && _binit != null;
     return Scaffold(
       appBar: AppBar(title: const Text('الباتش'), toolbarHeight: 52, actions: [
-        // ضيف باتش: الباتش الجديد بيعدي على القص والفلتر وبعدين بيظهر جنب اللي قبله في نفس الصورة
-        IconButton(
-            tooltip: 'ضيف باتش',
-            icon: const Icon(Icons.add_a_photo_rounded),
-            onPressed: busy ? null : () => _addBatch(true)),
-        IconButton(
-            tooltip: 'ضيف باتش من المعرض',
-            icon: const Icon(Icons.add_photo_alternate_rounded),
-            onPressed: busy ? null : () => _addBatch(false)),
+        // «ضيف باتش» اتنقل للصف اللي تحت (جنب «السيستم» و«اظبط الصورة»)
         if (img != null)
           IconButton(
               tooltip: 'استخراج النص',
@@ -8177,18 +8309,22 @@ class _BatchScreenState extends State<BatchScreen> {
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
             child: ValueListenableBuilder<bool>(
               valueListenable: _sysReady,
-              builder: (_, sysOk, __) => SizedBox(
-                width: double.infinity,
-                height: 50,
-                child: FilledButton.icon(
-                  onPressed: busy || !sysOk ? null : _send,
-                  icon: busy
-                      ? const SizedBox(
-                          width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
-                      : const Icon(Icons.send_rounded),
-                  label: const Text('إرسال'),
+              builder: (_, sysOk, __) => Column(mainAxisSize: MainAxisSize.min, children: [
+                _actionsRow(sysOk),
+                const SizedBox(height: 8),
+                SizedBox(
+                  width: double.infinity,
+                  height: 50,
+                  child: FilledButton.icon(
+                    onPressed: busy || !sysOk ? null : _send,
+                    icon: busy
+                        ? const SizedBox(
+                            width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.send_rounded),
+                    label: const Text('إرسال'),
+                  ),
                 ),
-              ),
+              ]),
             ),
           ),
         ),
@@ -8198,10 +8334,10 @@ class _BatchScreenState extends State<BatchScreen> {
               // الصورة ثابتة فوق (سحب الورقة مش بيتحوّل لتمرير)، والتمرير للي تحتها بس. الزر ثابت تحت.
               // الصورة بتاخد اللي فاضل بعد ما اللوحة اللي تحتها (الخانات والتحذيرات والتحكم) تاخد مساحتها؛
               // اللوحة بتسكرول بس لو الصورة وصلت لأقل ارتفاع (110). تكبير العرض والتصدير مش متأثرين.
-              const toolbarH = 46.0, minImg = 110.0;
+              const toolbarH = 46.0, minImg = 110.0, sizeRowH = 44.0;
               final total = cons.maxHeight;
               final imgCap = (total * 0.48).clamp(110.0, 420.0).toDouble();
-              final panelMax = math.max(96.0, total - toolbarH - minImg);
+              final panelMax = math.max(96.0, total - toolbarH - minImg - sizeRowH);
               return Column(children: [
                 SizedBox(
                   height: toolbarH,
@@ -8254,6 +8390,8 @@ class _BatchScreenState extends State<BatchScreen> {
                   ),
                 )),
                 )),
+                // شريط «الورقة» (إظهار + الحجم + رجوع) تحت الصورة على طول
+                SizedBox(height: sizeRowH, child: _sizeRow()),
                 ConstrainedBox(
                   constraints: BoxConstraints(maxHeight: panelMax),
                   child: SingleChildScrollView(
@@ -8271,7 +8409,7 @@ class _BatchScreenState extends State<BatchScreen> {
                             parts: parts.length >= 2 ? List.of(parts) : const [],
                             onPartsRead: _onPartsRead),
                       ),
-                      _sizeRow(),
+                      const SizedBox(height: 6),
                     ]),
                   ),
                 ),
