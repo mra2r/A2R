@@ -8019,20 +8019,37 @@ class _BatchScreenState extends State<BatchScreen> {
   }
 
   /// تعديل: قص بزوايا حرة وتدوير وفلاتر للصورة الحالية.
-  Future<bool> _edit({int tab = 0, bool fromCam = false, String? path, TagPos? keepPos}) async {
+  Future<bool> _edit(
+      {int tab = 0,
+      bool fromCam = false,
+      String? path,
+      TagPos? keepPos,
+      bool tagPv = false,
+      List<String> scopes = const []}) async {
     final cur = path ?? img;
     if (cur == null) return false;
+    final pv = tagPv && !noTag && tag != null && (path == null || path == img) ? tag : null;
     final out = await Navigator.push<String>(
       context,
       PageRouteBuilder<String>(
         transitionDuration: const Duration(milliseconds: 110),
         reverseTransitionDuration: const Duration(milliseconds: 100),
-        pageBuilder: (_, __, ___) =>
-            EditorPage(path: cur, prefix: 'batch_', initialTab: tab, canRetake: fromCam),
+        pageBuilder: (_, __, ___) => EditorPage(
+            path: cur,
+            prefix: 'batch_',
+            initialTab: tab,
+            canRetake: fromCam,
+            tagPreview: pv,
+            tagKeep: keepPos,
+            cropScopes: scopes),
         transitionsBuilder: (_, a, __, child) => FadeTransition(opacity: a, child: child),
       ),
     );
     if (out == kRetake) return true;
+    if (out != null && out.startsWith(kCropScope)) {
+      _scopeAsk = int.tryParse(out.substring(kCropScope.length));
+      return false;
+    }
     if (out == null || !mounted) return false;
     setState(() => busy = true);
     try {
@@ -8262,21 +8279,71 @@ class _BatchScreenState extends State<BatchScreen> {
   /// «اظبط الصورة»: شاشة التعديل (قص الأطراف، لف، فلتر، إضاءة/تباين/حدة، رجوع للأصل) على الصورة كلها.
   /// باتش واحد = نفس «تعديل». أكتر من باتش = على الصورة المجمّعة كلها مرة واحدة (فلتر واحد لكل الباتشات).
   Future<void> _adjustWhole() async {
-    final cur = img;
-    if (cur == null) return;
+    if (img == null) return;
     if (parts.length < 2) {
-      await _edit(tab: 0);
+      await _edit(tab: 0, tagPv: true);
       return;
     }
+    // «الكل» = الصورة المجمّعة كلها، «باتش N» = صورة الباتش ده لوحده (والصورة بتتعمل من جديد).
+    var scope = 0;
+    while (mounted && parts.length >= 2) {
+      _scopeAsk = null;
+      if (scope == 0) {
+        await _adjustMerged();
+      } else {
+        await _adjustPart(scope - 1);
+      }
+      final next = _scopeAsk;
+      _scopeAsk = null;
+      if (next == null || next == scope || next < 0 || next > parts.length) return;
+      scope = next;
+    }
+  }
+
+  int? _scopeAsk; // شاشة التعديل طلبت تروح لـ «الكل» (0) أو «باتش N» (N)
+
+  List<String> get _scopeLabels =>
+      parts.length < 2 ? const [] : ['الكل', for (var i = 0; i < parts.length; i++) 'باتش ${i + 1}'];
+
+  Future<void> _adjustMerged() async {
+    final cur = img;
+    if (cur == null) return;
     // الصورة المجمّعة متركّبة من صور متفلترة خلاص: بتبدأ من «أصلي» (من غير فلتر تلقائي فوق الفلتر)
     // ومن غير تحديد تلقائي للورقة (علشان القص مايمسكش باتش واحد بس).
     if (await Store.editOf(cur) == null) await Store.setEdit(cur, const EditParams());
     _lastScanManual = false;
     final keepPos = pos;
     if (!mounted) return;
-    await _edit(tab: 0, keepPos: keepPos);
+    await _edit(tab: 0, keepPos: keepPos, tagPv: true, scopes: _scopeLabels);
     if (img != null && img != cur) {
       (await SharedPreferences.getInstance()).setString('batchWholeEdit', img!);
+    }
+  }
+
+  /// قص/تعديل باتش واحد من «اظبط الصورة» (زي «تعديل» في قايمة الباتش): الباقي زي ما هو والصورة بتتعمل من جديد.
+  Future<void> _adjustPart(int i) async {
+    if (i < 0 || i >= parts.length) return;
+    final old = parts[i];
+    final out = await Navigator.push<String>(
+      context,
+      PageRouteBuilder<String>(
+        transitionDuration: const Duration(milliseconds: 110),
+        reverseTransitionDuration: const Duration(milliseconds: 100),
+        pageBuilder: (_, _, _) => EditorPage(
+            path: old, prefix: 'batch_', initialTab: 0, cropScopes: _scopeLabels, cropScope: i + 1),
+        transitionsBuilder: (_, a, _, child) => FadeTransition(opacity: a, child: child),
+      ),
+    );
+    if (out == null || out == kRetake || out == old || !mounted) return;
+    if (out.startsWith(kCropScope)) {
+      _scopeAsk = int.tryParse(out.substring(kCropScope.length));
+      return;
+    }
+    final cur = List.of(parts);
+    if (i >= cur.length || cur[i] != old) return;
+    cur[i] = out;
+    if (await _applyParts(cur)) {
+      await Store.del(old); // نفس «تعديل» في قايمة الباتش
     }
   }
 
@@ -8346,7 +8413,7 @@ class _BatchScreenState extends State<BatchScreen> {
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     children: [
                       if (parts.length < 2) ...[
-                        _pill(Icons.crop_rounded, 'تعديل', busy ? null : _edit),
+                        _pill(Icons.crop_rounded, 'تعديل', busy ? null : () => _edit(tagPv: true)),
                         const SizedBox(width: 6),
                         _pill(Icons.camera_alt_rounded, 'صوّر تاني', busy ? null : _replaceSingle),
                         const SizedBox(width: 6),
@@ -9471,6 +9538,62 @@ class _LiveQuadPainter extends CustomPainter {
 /// بترجّع مسار الصورة الجديدة بعد التعديل، أو null لو الموظف رجع من غير تأكيد.
 /// التعديل دايماً بيبدأ من النسخة الأصلية، فتقدر تكبّر القص أو ترجّع الفلتر في أي وقت.
 const kRetake = '__retake__'; // EditorPage بترجّعه لما الموظف يدوس "إعادة أخذ"
+const kCropScope = '__scope__:'; // EditorPage بترجّعه + الرقم لما الموظف يختار «الكل»/«باتش N» في القص (0 = الكل)
+
+/// «قص الأبيض»: أصغر مستطيل فيه حاجة مش بيضا في الصورة (left, top, right, bottom كنسب 0..1)،
+/// مع هامش صغير. null = مفيش حاجة تتقص (الصورة كلها بيضا، أو المحتوى واصل للحواف).
+List<double>? whiteTrimRect(Uint8List px, int w, int h, {int thr = 190, double margin = 0.015}) {
+  if (w < 8 || h < 8 || px.length < w * h * 4) return null;
+  final minRow = math.max(2, (w * 0.004).round()), minCol = math.max(2, (h * 0.004).round());
+  final colCnt = List<int>.filled(w, 0);
+  var top = -1, bottom = -1;
+  for (var y = 0; y < h; y++) {
+    var cnt = 0;
+    final row = y * w * 4;
+    for (var x = 0; x < w; x++) {
+      final i = row + x * 4;
+      final lum = (px[i] * 299 + px[i + 1] * 587 + px[i + 2] * 114) ~/ 1000;
+      if (lum < thr) {
+        cnt++;
+        colCnt[x]++;
+      }
+    }
+    if (cnt >= minRow) {
+      if (top < 0) top = y;
+      bottom = y;
+    }
+  }
+  if (top < 0) return null;
+  var left = -1, right = -1;
+  for (var x = 0; x < w; x++) {
+    if (colCnt[x] >= minCol) {
+      if (left < 0) left = x;
+      right = x;
+    }
+  }
+  if (left < 0) return null;
+  final m = margin * math.min(w, h);
+  final l = math.max(0.0, (left - m) / w), t = math.max(0.0, (top - m) / h);
+  final r = math.min(1.0, (right + 1 + m) / w), b = math.min(1.0, (bottom + 1 + m) / h);
+  if (l <= 0.005 && t <= 0.005 && r >= 0.995 && b >= 0.995) return null;
+  if (r - l < 0.05 || b - t < 0.05) return null;
+  return [l, t, r, b];
+}
+
+/// مكان ورقة البيانات في معاينة شاشة التعديل (نفس حساب شاشة الباتش بعد التعديل):
+/// [keep] مكان محفوظ يفضل زي ما هو، وإلا آخر مكان من تحت [lastBot] (cx، المسافة من تحت، الحجم)، وإلا أسفل الصورة بعرضها.
+TagPos editorTagPos(Tag t, double aspect, {TagPos? keep, List<double>? lastBot}) {
+  TagPos p;
+  if (keep != null) {
+    p = keep;
+  } else if (lastBot != null && lastBot.length == 3) {
+    p = TagPos(lastBot[0].clamp(0.0, 1.0).toDouble(), aspect - lastBot[1],
+        lastBot[2].clamp(kTagMinScale, 1.0).toDouble());
+  } else {
+    p = bottomTagPos(t, aspect);
+  }
+  return fitTagPos(p, t, aspect);
+}
 const kDelete = '__delete__'; // حذف الصفحة الحالية
 const kAllPrefix = '__all__'; // __all__|<EditParams json>|<path>: حفظ الصفحة الحالية وتطبيق الفلتر على كل الصفحات
 const kNavPrefix = '__nav__'; // __nav__|next|<path> أو __nav__|prev|<path>: انتقال لصفحة تانية بعد حفظ التعديل
@@ -9742,6 +9865,12 @@ class EditorPage extends StatefulWidget {
   final String path;
   final String prefix; // 'batch_' أو 'r_'
   final int initialTab; // 0 قص، 1 تدوير، 2 ألوان/فلاتر
+  /// الباتش: ورقة البيانات بتظهر في المعاينة بس زي ما هتتبعت (مش بتترسم في الملف). null = من غير ورقة.
+  final Tag? tagPreview;
+  final TagPos? tagKeep; // مكان الورقة لو هيفضل زي ما هو بعد التعديل
+  /// أكتر من باتش: اختيارات القص «الكل» / «باتش 1» / ... (فاضية = مفيش)، و[cropScope] المختار دلوقتي.
+  final List<String> cropScopes;
+  final int cropScope;
   const EditorPage(
       {super.key,
       required this.path,
@@ -9750,7 +9879,11 @@ class EditorPage extends StatefulWidget {
       this.canRetake = false,
       this.pageIndex = 0,
       this.pageCount = 0,
-      this.canDelete = false});
+      this.canDelete = false,
+      this.tagPreview,
+      this.tagKeep,
+      this.cropScopes = const [],
+      this.cropScope = 0});
   @override
   State<EditorPage> createState() => _EditorPageState();
 }
@@ -9798,6 +9931,10 @@ class _EditorPageState extends State<EditorPage> {
   int _viewGen = 0;
   bool _receiptQuality = false;
   bool _detailPreview = false;
+  // معاينة ورقة البيانات (الباتش): للعرض بس — الإخفاء مش بيتحفظ ولا بيأثر على الصورة اللي هتتبعت
+  ui.Image? _tagImg;
+  bool _tagShown = true;
+  List<double>? _lastBot;
   Timer? _detailTimer;
   ui.Image? cleaned; // نسخة منضّفة للمعاينة لما الفلتر من فلاتر الإيصال
   // النسخة المنضّفة المعروضة اتعملت بأي وضع تنضيف: 0 إيصال، 1 حراري باهت، 2 تنضيف بس
@@ -9932,11 +10069,123 @@ class _EditorPageState extends State<EditorPage> {
   void initState() {
     super.initState();
     _init();
+    if (widget.tagPreview != null) unawaited(_loadTagPreview());
+  }
+
+  Future<void> _loadTagPreview() async {
+    try {
+      final v = (await SharedPreferences.getInstance()).getString('lastBot_b')?.split(',');
+      if (v != null && v.length == 3) {
+        final a = double.tryParse(v[0]), b = double.tryParse(v[1]), c = double.tryParse(v[2]);
+        if (a != null && b != null && c != null && a.isFinite && b.isFinite && c.isFinite) _lastBot = [a, b, c];
+      }
+      final im = await decodeImage(widget.tagPreview!.png);
+      if (!mounted) {
+        im.dispose();
+        return;
+      }
+      setState(() => _tagImg = im);
+    } catch (e, st) {
+      AppLog.e('editor.tagPreview', e, st);
+    }
+  }
+
+  /// الورقة فوق الصورة في المعاينة: مكانها محسوب على مستطيل القص (تقريباً زي الصورة بعد التعديل).
+  List<Widget> _tagOverlay(Size s, Offset pan) {
+    final ti = _tagImg, t = widget.tagPreview;
+    if (ti == null || t == null || !_tagShown) return const [];
+    var l = double.infinity, tp = double.infinity, r = -double.infinity, b = -double.infinity;
+    for (final p in quad) {
+      final x = p.dx * s.width * _zm + pan.dx, y = p.dy * s.height * _zm + pan.dy;
+      l = math.min(l, x);
+      r = math.max(r, x);
+      tp = math.min(tp, y);
+      b = math.max(b, y);
+    }
+    final rw = r - l, rh = b - tp;
+    if (rw < 8 || rh < 8) return const [];
+    final pos = editorTagPos(t, rh / rw, keep: widget.tagKeep, lastBot: _lastBot);
+    final tw = pos.s * rw, th = tw * t.h / t.w;
+    return [Positioned(
+      left: l + pos.cx * rw - tw / 2,
+      top: tp + pos.cy * rw - th / 2,
+      width: tw,
+      height: th,
+      child: IgnorePointer(child: RawImage(image: ti, fit: BoxFit.fill, filterQuality: FilterQuality.medium)),
+    )];
+  }
+
+  /// زرار «الورقة ظاهرة / مخفية» (معاينة بس).
+  Widget _tagChip() {
+    final on = _tagShown;
+    return Material(
+      color: on ? Colors.black.withValues(alpha: 0.72) : kAccent,
+      shape: StadiumBorder(side: BorderSide(color: kAccent, width: 1.5)),
+      child: InkWell(
+        customBorder: const StadiumBorder(),
+        onTap: () {
+          HapticFeedback.selectionClick();
+          setState(() => _tagShown = !on);
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(on ? Icons.visibility_rounded : Icons.visibility_off_rounded,
+                size: 17, color: on ? kAccent : pal.onAccent),
+            const SizedBox(width: 6),
+            Text(on ? 'الورقة ظاهرة' : 'الورقة مخفية',
+                style: TextStyle(
+                    fontSize: 13, fontWeight: FontWeight.bold, color: on ? kAccent : pal.onAccent)),
+          ]),
+        ),
+      ),
+    );
+  }
+
+  /// «الكل» / «باتش N»: بيقفل الشاشة دي ويفتح القص على الاختيار التاني (بعد تأكيد لو فيه تعديل مش متحفظ).
+  Future<void> _pickScope(int i) async {
+    if (i == widget.cropScope || busy) return;
+    if (_sig() != _sig0) {
+      final go = await askYesNo(context, 'تسيب التعديل ده؟',
+          'التعديل اللي عملته هنا لسه ماتحفظش وهيتلغي. علشان تحفظه دوس ✓ الأول.',
+          yes: 'كمّل من غير حفظ', no: 'لا');
+      if (!go || !mounted) return;
+    }
+    Navigator.pop(context, '$kCropScope$i');
+  }
+
+  /// «قص الأبيض»: الإطار بيتحط على الجزء اللي فيه كتابة/ورق ويشيل الأبيض الفاضي حواليه.
+  Future<void> _trimWhite() async {
+    final v = view;
+    if (v == null || busy) return;
+    setState(() => busy = true);
+    try {
+      final bd = await v.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (bd == null || !mounted) return;
+      final r = whiteTrimRect(_bytesOf(bd), v.width, v.height);
+      if (!mounted) return;
+      if (r == null) {
+        snack(context, 'مفيش أطراف بيضا فاضية تتقص');
+        return;
+      }
+      HapticFeedback.selectionClick();
+      setState(() {
+        _quadTouched = true;
+        angle = 0;
+        quad = [Offset(r[0], r[1]), Offset(r[2], r[1]), Offset(r[2], r[3]), Offset(r[0], r[3])];
+      });
+      _mark();
+    } catch (e, st) {
+      AppLog.e('editor.trimWhite', e, st);
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
   }
 
   @override
   void dispose() {
     _detailTimer?.cancel();
+    _tagImg?.dispose();
     view?.dispose();
     cleaned?.dispose();
     sharpImg?.dispose();
@@ -10562,9 +10811,27 @@ class _EditorPageState extends State<EditorPage> {
   Widget _panel() {
     switch (tab) {
       case 0:
+        final scopes = widget.cropScopes;
         return Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-          const Text('اسحب الزوايا أو منتصف الحواف، واسحب جوه الإطار لتحريكه',
-              textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: Colors.grey)),
+          if (scopes.length > 1)
+            SizedBox(
+              height: 40,
+              child: ListView(scrollDirection: Axis.horizontal, children: [
+                for (var i = 0; i < scopes.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 6),
+                    child: ChoiceChip(
+                      label: Text(scopes[i]),
+                      selected: i == widget.cropScope,
+                      onSelected: busy ? null : (_) => _pickScope(i),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+              ]),
+            )
+          else
+            const Text('اسحب الزوايا أو منتصف الحواف، واسحب جوه الإطار لتحريكه',
+                textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: Colors.grey)),
           const SizedBox(height: 8),
           Row(children: [
             Expanded(
@@ -10574,7 +10841,15 @@ class _EditorPageState extends State<EditorPage> {
                 label: const Text('تلقائي'),
               ),
             ),
-            const SizedBox(width: 8),
+            const SizedBox(width: 6),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: busy ? null : _trimWhite,
+                icon: const Icon(Icons.content_cut_rounded),
+                label: const Text('قص الأبيض'),
+              ),
+            ),
+            const SizedBox(width: 6),
             Expanded(
               child: OutlinedButton.icon(
                 onPressed: busy
@@ -10777,7 +11052,7 @@ class _EditorPageState extends State<EditorPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('تعديل الصورة'),
+        title: Text(widget.tagPreview != null || widget.cropScopes.isNotEmpty ? 'اظبط الصورة' : 'تعديل الصورة'),
         actions: [
           IconButton(
             tooltip: 'تراجع',
@@ -10810,7 +11085,8 @@ class _EditorPageState extends State<EditorPage> {
           ? const Center(child: CircularProgressIndicator())
           : Column(children: [
               Expanded(
-                child: Padding(
+                child: Stack(children: [
+                 Positioned.fill(child: Padding(
                   padding: EdgeInsets.zero,
                   child: LayoutBuilder(builder: (ctx, cons) {
                     const pad = 14.0;
@@ -10846,6 +11122,7 @@ class _EditorPageState extends State<EditorPage> {
                                     Matrix4.diagonal3Values(_zm, _zm, 1),
                                 child: RepaintBoundary(child: _img(w, h)),
                               ),
+                              ..._tagOverlay(size, pan),
                               Positioned.fill(child: CustomPaint(painter: _QuadPainter(quad, _zm, pan))),
                               if (focus != null) _loupe(focus, size),
                               if (zoomed)
@@ -10876,11 +11153,13 @@ class _EditorPageState extends State<EditorPage> {
                       ),
                     );
                   }),
-                ),
+                 )),
+                 if (_tagImg != null) Positioned(top: 6, left: 8, child: _tagChip()),
+                ]),
               ),
               if (widget.pageCount > 0) _pager(),
               SizedBox(
-                height: tab == 2 ? 150 : 112,
+                height: (tab == 2 || (tab == 0 && widget.cropScopes.length > 1)) ? 150 : 112,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 12),
                   child: _panel(),
