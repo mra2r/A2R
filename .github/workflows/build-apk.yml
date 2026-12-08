@@ -132,6 +132,9 @@ jobs:
           s = open(p, encoding='utf-8').read()
           perms = (
               '<uses-permission android:name="android.permission.CAMERA"/>\n'
+              # التحديث من جوه التطبيق: نت + إذن فتح شاشة تثبيت الـ APK
+              '    <uses-permission android:name="android.permission.INTERNET"/>\n'
+              '    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>\n'
               '    <uses-feature android:name="android.hardware.camera" android:required="false"/>\n'
               '    '
           )
@@ -158,10 +161,12 @@ jobs:
           code = """package PKG
 
           import android.content.Context
+          import android.content.Intent
           import android.hardware.Sensor
           import android.hardware.SensorEvent
           import android.hardware.SensorEventListener
           import android.hardware.SensorManager
+          import android.net.Uri
           import android.view.KeyEvent
           import io.flutter.embedding.android.FlutterActivity
           import io.flutter.embedding.engine.FlutterEngine
@@ -203,6 +208,22 @@ jobs:
                       }
                   }
                   camChannel = cam
+
+                  // التحديث: لو التنزيل جوه التطبيق فشل نفتح رابط الـ APK في المتصفح
+                  MethodChannel(messenger, "a2r/update").setMethodCallHandler { call, result ->
+                      if (call.method == "openUrl") {
+                          try {
+                              val i = Intent(Intent.ACTION_VIEW, Uri.parse(call.arguments as String))
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                              startActivity(i)
+                              result.success(true)
+                          } catch (e: Exception) {
+                              result.success(false)
+                          }
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
 
                   // ميزان الاستقامة: قراءات الحساس [x, y, z] لـ main.dart
                   EventChannel(messenger, "a2r/tilt").setStreamHandler(object : EventChannel.StreamHandler {
@@ -259,7 +280,7 @@ jobs:
           }
           """.replace('PKG', pkg)
           open(p, 'w', encoding='utf-8').write(code)
-          assert '"a2r/cam_hw"' in code and '"a2r/tilt"' in code
+          assert '"a2r/cam_hw"' in code and '"a2r/tilt"' in code and '"a2r/update"' in code
           print(p, pkg)
           PY
 
