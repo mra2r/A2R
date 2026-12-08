@@ -6178,6 +6178,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 )),
                 const SizedBox(height: 16),
                 OutlinedButton.icon(
+                  onPressed: () => AppUpdate.manualCheck(context),
+                  icon: const Icon(Icons.system_update_rounded),
+                  label: const Text('دوّر على تحديث'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
                   onPressed: () => AppLog.share(context),
                   icon: const Icon(Icons.bug_report_rounded),
                   label: const Text('إرسال سجل الأخطاء'),
@@ -6195,6 +6201,339 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ]),
             ),
     );
+  }
+}
+
+// =====================================================================
+//  التحديث من جوه التطبيق (آخر Release على GitHub)
+// =====================================================================
+
+/// الـ repo بتاع التطبيق نفسه: منه بنعرف آخر نسخة وننزّل الـ APK.
+const kUpdateRepo = 'mra2r/A2R';
+const _kUpdateChannel = MethodChannel('a2r/update');
+
+/// رقم N من "v1.N" أو "1.N" (نفس ترقيم الـ workflow). أي شكل تاني = null.
+int? a2rVersionNumber(String v) {
+  final m = RegExp(r'^v?1\.(\d+)$').firstMatch(v.trim());
+  return m == null ? null : int.tryParse(m.group(1)!);
+}
+
+/// true لو نسخة GitHub أحدث من المتثبتة. المقارنة على N كرقم (1.170 > 1.99).
+/// لو رقم النسخة المتثبتة مش معروف (dev) بنعتبرها أقدم بس في الفحص اليدوي.
+bool a2rIsNewer(String remote, String local, {bool unknownLocalIsOld = false}) {
+  final r = a2rVersionNumber(remote);
+  if (r == null) return false;
+  final l = a2rVersionNumber(local);
+  if (l == null) return unknownLocalIsOld;
+  return r > l;
+}
+
+class AppRelease {
+  final String tag;
+  final String? apkUrl;
+  final String pageUrl;
+  const AppRelease({required this.tag, required this.apkUrl, required this.pageUrl});
+}
+
+class AppUpdate {
+  static DateTime? _lastCheck;
+  static String? _skippedTag; // «بعدين»: مش هنسأل تاني لحد ما التطبيق يتفتح من جديد
+  static AppRelease? _pending;
+  static bool _checking = false;
+  static bool _dialogOpen = false;
+  static bool _downloading = false;
+
+  static HttpClient _client() => HttpClient()
+    ..connectionTimeout = const Duration(seconds: 20)
+    ..userAgent = 'A2R-app/$kVersion';
+
+  /// طلب واحد بس للـ API (من غير تسجيل دخول). لو فشل: صفحة releases/latest وبنقرا التاج من التحويل.
+  static Future<AppRelease?> fetchLatest() async {
+    final c = _client();
+    try {
+      try {
+        final req = await c.getUrl(Uri.parse('https://api.github.com/repos/$kUpdateRepo/releases/latest'));
+        req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+        final res = await req.close().timeout(const Duration(seconds: 20));
+        final body = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 20));
+        if (res.statusCode == 200) {
+          final j = jsonDecode(body);
+          if (j is Map) {
+            final tag = (j['tag_name'] ?? '').toString();
+            String? apk;
+            final assets = j['assets'];
+            if (assets is List) {
+              for (final a in assets) {
+                if (a is! Map) continue;
+                final name = (a['name'] ?? '').toString();
+                final u = (a['browser_download_url'] ?? '').toString();
+                if (!name.toLowerCase().endsWith('.apk') || u.isEmpty) continue;
+                apk = u;
+                if (name == 'A2R.apk') break;
+              }
+            }
+            if (tag.isNotEmpty) {
+              final page = (j['html_url'] ?? '').toString();
+              return AppRelease(
+                  tag: tag,
+                  apkUrl: apk,
+                  pageUrl: page.isEmpty ? 'https://github.com/$kUpdateRepo/releases/latest' : page);
+            }
+          }
+        }
+      } catch (e) {
+        AppLog.i('update api: $e');
+      }
+      final req = await c.getUrl(Uri.parse('https://github.com/$kUpdateRepo/releases/latest'));
+      req.followRedirects = false;
+      final res = await req.close().timeout(const Duration(seconds: 20));
+      final loc = res.headers.value(HttpHeaders.locationHeader) ?? '';
+      await res.drain<void>().catchError((_) {});
+      final m = RegExp(r'/releases/tag/([^/?#]+)').firstMatch(loc);
+      if (m == null) return null;
+      final tag = Uri.decodeComponent(m.group(1)!);
+      return AppRelease(
+          tag: tag,
+          apkUrl: 'https://github.com/$kUpdateRepo/releases/download/$tag/A2R.apk',
+          pageUrl: 'https://github.com/$kUpdateRepo/releases/tag/$tag');
+    } finally {
+      c.close(force: true);
+    }
+  }
+
+  /// فحص هادي: أول ما التطبيق يفتح، وبعد كده مرة كل ~6 ساعات بالكتير وهو مفتوح.
+  static Future<void> autoCheck() async {
+    if (!Platform.isAndroid || _checking || _downloading) return;
+    final now = DateTime.now();
+    final last = _lastCheck;
+    if (last != null && now.difference(last) < const Duration(hours: 6)) return;
+    _checking = true;
+    _lastCheck = now;
+    try {
+      final r = await fetchLatest();
+      if (r != null && r.apkUrl != null && a2rIsNewer(r.tag, kVersion)) {
+        _pending = r;
+      } else {
+        if (r != null) _pending = null;
+        unawaited(_cleanup());
+      }
+    } catch (e, st) {
+      AppLog.e('update.check', e, st);
+    } finally {
+      _checking = false;
+    }
+  }
+
+  /// بيظهر بس والشاشة الرئيسية قدام ومفيش حاجة شغالة (مش وسط شغل). عمره ما بيمنع الاستخدام.
+  static Future<void> maybeOffer(BuildContext context, {bool busy = false}) async {
+    final r = _pending;
+    if (r == null || busy || r.tag == _skippedTag || _dialogOpen || _downloading) return;
+    if (!(ModalRoute.of(context)?.isCurrent ?? false)) return;
+    _dialogOpen = true;
+    try {
+      final go = await askYesNo(context, 'في تحديث جديد ${r.tag} — حدّث دلوقتي',
+          'النسخة اللي عندك v$kVersion. التحديث بيتثبت فوق القديم، وشغلك وملفاتك بيفضلوا زي ما هما.',
+          yes: 'حدّث', no: 'بعدين');
+      _skippedTag = r.tag; // مرة واحدة في الفتحة دي، سواء حدّث أو قال بعدين
+      if (go && context.mounted) await _install(context, r);
+    } finally {
+      _dialogOpen = false;
+    }
+  }
+
+  /// زرار «دوّر على تحديث» في الإعدادات.
+  static Future<void> manualCheck(BuildContext context) async {
+    if (_downloading || _dialogOpen) return;
+    final nav = Navigator.of(context, rootNavigator: true);
+    _dialogOpen = true;
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => const Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          content: Row(children: [
+            SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5)),
+            SizedBox(width: 16),
+            Expanded(child: Text('بندوّر على تحديث...')),
+          ]),
+        ),
+      ),
+    ));
+    AppRelease? r;
+    try {
+      r = await fetchLatest();
+      _lastCheck = DateTime.now();
+    } catch (e, st) {
+      AppLog.e('update.manual', e, st);
+    }
+    nav.pop();
+    _dialogOpen = false;
+    if (!context.mounted) return;
+    if (r == null) {
+      snack(context, 'مقدرناش نوصل لـ GitHub دلوقتي. اتأكد من النت وجرّب تاني');
+      return;
+    }
+    if (!a2rIsNewer(r.tag, kVersion, unknownLocalIsOld: true)) {
+      snack(context, 'إنت على آخر نسخة v$kVersion');
+      return;
+    }
+    if (r.apkUrl == null) {
+      snack(context, 'في نسخة ${r.tag} بس ملف التثبيت لسه مش جاهز. جرّب كمان شوية');
+      return;
+    }
+    _pending = r;
+    _dialogOpen = true;
+    try {
+      final go = await askYesNo(context, 'في تحديث جديد ${r.tag} — حدّث دلوقتي',
+          'النسخة اللي عندك v$kVersion. التحديث بيتثبت فوق القديم، وشغلك وملفاتك بيفضلوا زي ما هما.',
+          yes: 'حدّث', no: 'بعدين');
+      _skippedTag = r.tag;
+      if (go && context.mounted) await _install(context, r);
+    } finally {
+      _dialogOpen = false;
+    }
+  }
+
+  static Future<Directory> _dir() async =>
+      Directory('${(await getTemporaryDirectory()).path}/a2r_update');
+
+  /// بنمسح ملفات التحديث القديمة (جوه كاش التطبيق بس).
+  static Future<void> _cleanup() async {
+    try {
+      final d = await _dir();
+      if (await d.exists()) await d.delete(recursive: true);
+    } catch (_) {}
+  }
+
+  static Future<void> _install(BuildContext context, AppRelease r) async {
+    final url = r.apkUrl;
+    if (url == null) return;
+    _downloading = true;
+    final progress = ValueNotifier<double?>(null);
+    var cancelled = false;
+    HttpClient? client;
+    final nav = Navigator.of(context, rootNavigator: true);
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => PopScope(
+        canPop: false,
+        child: Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: Text('بننزّل ${r.tag}'),
+            content: ValueListenableBuilder<double?>(
+              valueListenable: progress,
+              builder: (context, v, child) => Column(mainAxisSize: MainAxisSize.min, children: [
+                LinearProgressIndicator(value: v),
+                const SizedBox(height: 10),
+                Text(v == null ? 'استنى شوية...' : '${(v * 100).round()}%'),
+              ]),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  cancelled = true;
+                  client?.close(force: true);
+                },
+                child: const Text('إلغاء'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ));
+    File? apk;
+    try {
+      apk = await _download(url, r.tag, (p) => progress.value = p, (c) => client = c);
+    } catch (e, st) {
+      if (!cancelled) AppLog.e('update.download', e, st);
+    }
+    nav.pop();
+    _downloading = false;
+    progress.dispose();
+    if (cancelled || !context.mounted) return;
+    if (apk == null) {
+      await _offerBrowser(context, r, 'التنزيل ماكملش');
+      return;
+    }
+    await _openInstaller(context, apk, r);
+  }
+
+  static Future<File> _download(String url, String tag, void Function(double?) onProgress,
+      void Function(HttpClient) onClient) async {
+    final dir = await _dir();
+    if (await dir.exists()) await dir.delete(recursive: true);
+    await dir.create(recursive: true);
+    final out = File('${dir.path}/A2R-$tag.apk');
+    final part = File('${out.path}.part');
+    final c = _client();
+    onClient(c);
+    try {
+      final req = await c.getUrl(Uri.parse(url)); // GitHub بيحوّل لرابط التنزيل: HttpClient بيتبعه لوحده
+      final res = await req.close().timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200) {
+        await res.drain<void>().catchError((_) {});
+        throw HttpException('HTTP ${res.statusCode}');
+      }
+      final total = res.contentLength;
+      var got = 0;
+      final sink = part.openWrite();
+      try {
+        await for (final chunk in res.timeout(const Duration(seconds: 60))) {
+          sink.add(chunk);
+          got += chunk.length;
+          onProgress(total > 0 ? got / total : null);
+        }
+        await sink.flush();
+      } finally {
+        await sink.close();
+      }
+      if ((total > 0 && got != total) || got < 1024 * 1024) {
+        throw HttpException('APK ناقص ($got / $total)');
+      }
+      return await part.rename(out.path);
+    } finally {
+      c.close(force: true);
+    }
+  }
+
+  static Future<void> _openInstaller(BuildContext context, File apk, AppRelease r) async {
+    try {
+      // أندرويد 8+: لازم «السماح بتثبيت تطبيقات من المصدر ده» لـ A2R (أول مرة بس).
+      final st = await Permission.requestInstallPackages.status;
+      if (!st.isGranted) {
+        if (!context.mounted) return;
+        final ok = await askYesNo(context, 'إذن تثبيت التحديث',
+            'أول مرة بس: هتفتح صفحة «تثبيت تطبيقات غير معروفة». فعّل «السماح من المصدر ده» لـ A2R وارجع بزرار الرجوع، والتثبيت هيكمل.',
+            yes: 'افتح', no: 'بعدين');
+        if (!ok) return;
+        await Permission.requestInstallPackages.request();
+      }
+      final res = await OpenFilex.open(apk.path, type: 'application/vnd.android.package-archive');
+      if (res.type != ResultType.done) throw StateError('${res.type}: ${res.message}');
+    } catch (e, st) {
+      AppLog.e('update.install', e, st);
+      if (context.mounted) await _offerBrowser(context, r, 'شاشة التثبيت مفتحتش');
+    }
+  }
+
+  /// لو التنزيل أو التثبيت فشل (زي TLS على تليفونات قديمة): نفتح رابط التحديث في المتصفح.
+  static Future<void> _offerBrowser(BuildContext context, AppRelease r, String title) async {
+    final go = await askYesNo(context, title,
+        'تقدر تنزّل التحديث ${r.tag} من المتصفح وتثبّته من التنزيلات.',
+        yes: 'افتح في المتصفح', no: 'بعدين');
+    if (!go) return;
+    final url = r.apkUrl ?? r.pageUrl;
+    try {
+      final ok = await _kUpdateChannel.invokeMethod<bool>('openUrl', url);
+      if (ok == true) return;
+    } catch (e, st) {
+      AppLog.e('update.browser', e, st);
+    }
+    await Clipboard.setData(ClipboardData(text: url));
+    if (context.mounted) snack(context, 'مقدرناش نفتح المتصفح. الرابط اتنسخ: افتح المتصفح والصقه');
   }
 }
 
@@ -6244,6 +6583,13 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   Future<void> _onResume() async {
     // مفيش مسح بالوقت: كل حاجة بتفضل في "ملفاتي" لحد ما تتمسح بالإيد
     await _reload();
+    unawaited(_checkUpdate());
+  }
+
+  /// فحص التحديث (هادي، مرة كل ~6 ساعات بالكتير) وبعده بنعرضه لو الشاشة الرئيسية فاضية.
+  Future<void> _checkUpdate() async {
+    await AppUpdate.autoCheck();
+    if (mounted) unawaited(AppUpdate.maybeOffer(context, busy: busy));
   }
 
   /// وقت مختصر: "النهارده 14:05" أو "24/11 14:05".
@@ -6263,6 +6609,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       AppLog.e('_init', e, st);
     }
     await _reload();
+    unawaited(_checkUpdate());
   }
 
   Future<void> _reload() async {
@@ -6301,6 +6648,8 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       batchSentAt = bs;
       receiptsSentAt = rs;
     });
+    // لو في تحديث مستني وكنا وسط شغل، بيظهر لما نرجع للرئيسية
+    unawaited(AppUpdate.maybeOffer(context, busy: busy));
   }
 
   String _savedKind(String path) {
