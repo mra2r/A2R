@@ -4212,7 +4212,116 @@ Future<List<String>> readAllTextRows(String path) async {
   return _ocrRowsOfLines(lines);
 }
 
+// >>> OCRBOOST — قراءة تانية من نسخة مؤقتة (مكبّرة/متنضفة من الظل) لما الأولى تفوّت العدد أو الإجمالي.
+// النسخة دي للقراءة بس: بتتعمل في الكاش وبتتمسح على طول، وصورة الباتش اللي بتتبعت مبتتلمسش.
+
+/// عرض النسخة المكبّرة: الصور الصغيرة بس (أطول ضلع أقل من 1400) بتتكبّر لحد ×2 (أقصى أطول ضلع 2400).
+/// بيرجّع نفس العرض لو الصورة مش محتاجة تكبير.
+int ocrBoostWidth(int w, int h) {
+  final long = math.max(w, h);
+  if (w <= 0 || h <= 0 || long >= 1400) return w;
+  final k = math.min(2.0, 2400 / long);
+  return (w * k).round();
+}
+
+/// بتملا العدد/الإجمالي الفاضيين بس من القراءة التانية. لو الأولى مقرتش أي نص خالص بناخد التانية كلها.
+/// لو عدد الأوراق مختلف بين القراءتين منخلطش (الأرقام ممكن تكون من أوراق مختلفة).
+BatchOcr mergeOcrSecondRead(BatchOcr a, BatchOcr b) {
+  if (a.count != null && a.total != null) return a;
+  if (b.count == null && b.total == null) return a;
+  if (!a.hasText && a.count == null && a.total == null) return b;
+  if (a.parts != b.parts) return a;
+  return BatchOcr(
+    a.count ?? b.count,
+    a.total ?? b.total,
+    parts: a.parts,
+    missing: a.missing,
+    detail: a.detail,
+    tids: a.tids.isNotEmpty ? a.tids : b.tids,
+    receiptDate: a.receiptDate ?? b.receiptDate,
+    dateIsToday: a.receiptDate != null ? a.dateIsToday : b.dateIsToday,
+    isReprint: a.isReprint || b.isReprint,
+    isSummaryReport: a.isSummaryReport || b.isSummaryReport,
+    isBatchClosed: a.isBatchClosed || b.isBatchClosed,
+    hasText: a.hasText || b.hasText,
+    sheetCounts: a.sheetCounts,
+    sheetTotals: a.sheetTotals,
+    batchNos: a.batchNos.isNotEmpty ? a.batchNos : b.batchNos,
+  );
+}
+
+/// نسخة مؤقتة للقراءة بس (PNG في الكاش): تكبير للصور الصغيرة و/أو تنضيف الظل (فلتر الإيصال رمادي).
+/// null = مفيش داعي (صورة كبيرة ومن غير تنضيف) أو حصل خطأ.
+Future<String?> ocrBoostCopy(String path, {required bool clean}) async {
+  ui.Image? img, out;
+  try {
+    final bytes = await File(path).readAsBytes();
+    final sz = await imageSize(bytes);
+    final tw = ocrBoostWidth(sz.w, sz.h);
+    if (!clean && tw == sz.w) return null;
+    img = await decodeImage(bytes, maxWidth: tw == sz.w ? null : tw);
+    final w = img.width, h = img.height;
+    if (clean) {
+      final bd = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
+      if (bd == null) return null;
+      final rgba = await compute(_cleanJob, <String, dynamic>{
+        'src': _bytesOf(bd),
+        'w': w,
+        'h': h,
+        'gray': true,
+      });
+      out = await _imageFromRgba(rgba, w, h);
+    }
+    final png = await (out ?? img).toByteData(format: ui.ImageByteFormat.png);
+    if (png == null) return null;
+    final d = await getTemporaryDirectory();
+    final f = File('${d.path}/ocrboost_${DateTime.now().microsecondsSinceEpoch}.png');
+    await f.writeAsBytes(_bytesOf(png), flush: true);
+    return f.path;
+  } catch (e, st) {
+    AppLog.e('ocrBoostCopy', e, st);
+    return null;
+  } finally {
+    img?.dispose();
+    out?.dispose();
+  }
+}
+
+/// قراءة الباتش: أول قراءة زي ما هي من الصورة نفسها. لو العدد أو الإجمالي فاتوا، قراءة تانية من نسخة
+/// مؤقتة مكبّرة (لو الصورة صغيرة) وبعدين من نسخة متنضفة من الظل، في حدود ~14 ثانية علشان المهلة الكلية.
 Future<BatchOcr> readBatchInfo(String path) async {
+  final sw = Stopwatch()..start();
+  var r = await _readBatchInfoOnce(path);
+  if (r.count != null && r.total != null) return r;
+  for (final clean in const [false, true]) {
+    final left = 14000 - sw.elapsedMilliseconds;
+    if (left < 1500) break;
+    String? tmp;
+    try {
+      tmp = await ocrBoostCopy(path, clean: clean).timeout(Duration(milliseconds: left));
+      if (tmp == null) continue;
+      final left2 = 14000 - sw.elapsedMilliseconds;
+      if (left2 < 1000) break;
+      final b = await _readBatchInfoOnce(tmp).timeout(Duration(milliseconds: left2));
+      final m = mergeOcrSecondRead(r, b);
+      AppLog.i('batch ocr boost clean=$clean: ${b.count} / ${b.total} -> ${m.count} / ${m.total}');
+      r = m;
+      if (r.count != null && r.total != null) break;
+    } catch (e) {
+      AppLog.i('batch ocr boost failed: $e');
+    } finally {
+      if (tmp != null) {
+        try {
+          await File(tmp).delete();
+        } catch (_) {}
+      }
+    }
+  }
+  return r;
+}
+// <<< OCRBOOST
+
+Future<BatchOcr> _readBatchInfoOnce(String path) async {
   final lines = await _ocrLinesOf(path);
   {
     List<String> toRows(List<mlt.TextLine> ls) => _ocrRowsOfLines(ls);
@@ -10276,6 +10385,8 @@ class _EditorPageState extends State<EditorPage> {
   bool _seedUnbaked = false;
   bool busy = false;
   bool _quadTouched = false; // الموظف حدد الإطار بنفسه: القص التلقائي المتأخر ميلمسوش
+  // القص الذكي مكانش متأكد من الحواف فساب الصورة كاملة: سطر تنبيه (مبيمنعش أي حاجة) لحد ما يعدّل بإيده
+  bool _edgeUnsure = false;
   ui.Image? view; // نسخة خفيفة للعرض بس (بعد التدوير 90)
   int _viewGen = 0;
   bool _receiptQuality = false;
@@ -10490,6 +10601,29 @@ class _EditorPageState extends State<EditorPage> {
       ),
     );
   }
+
+  /// سطر «مش متأكد من الحواف»: القص الذكي ساب الصورة كاملة. للتنبيه بس، ودوسة عليه تقفله.
+  Widget _edgeHint() => Material(
+        color: Colors.black.withValues(alpha: 0.78),
+        shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12), side: BorderSide(color: kAccent, width: 1.2)),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => setState(() => _edgeUnsure = false),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(children: [
+              Icon(Icons.crop_free_rounded, size: 18, color: kAccent),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text('مش متأكد من الحواف — سيبت الصورة كاملة، اظبطها بإيدك',
+                    style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
+              ),
+              const Icon(Icons.close_rounded, size: 16, color: Colors.white70),
+            ]),
+          ),
+        ),
+      );
 
   /// «الكل» / «باتش N»: بيقفل الشاشة دي ويفتح القص على الاختيار التاني (بعد تأكيد لو فيه تعديل مش متحفظ).
   Future<void> _pickScope(int i) async {
@@ -11047,7 +11181,11 @@ class _EditorPageState extends State<EditorPage> {
   Future<void> _refineQuad() async {
     try {
       final q = await detectDocQuad(src!);
-      if (!mounted || _quadTouched || q == null) return;
+      if (!mounted || _quadTouched) return;
+      if (q == null) {
+        if (autoCropMode == 0 && _quadFull()) setState(() => _edgeUnsure = true);
+        return;
+      }
       var r = q;
       for (var i = 0; i < turns; i++) {
         r = _turnCw(r);
@@ -11067,13 +11205,18 @@ class _EditorPageState extends State<EditorPage> {
       if (!mounted) return;
       if (silent && _quadTouched) return;
       if (q == null) {
-        snack(context, 'حدود الإيصال مش واضحة. قرّب الورقة وخلي خلفيتها مختلفة، أو حدد الأركان بإيدك');
+        if (silent && autoCropMode == 0 && _quadFull()) {
+          setState(() => _edgeUnsure = true);
+        } else {
+          snack(context, 'حدود الإيصال مش واضحة. قرّب الورقة وخلي خلفيتها مختلفة، أو حدد الأركان بإيدك');
+        }
       } else {
         var r = q;
         for (var i = 0; i < turns; i++) {
           r = _turnCw(r);
         }
         setState(() {
+          _edgeUnsure = false;
           quad = r;
           angle = 0;
         });
@@ -11504,6 +11647,8 @@ class _EditorPageState extends State<EditorPage> {
                   }),
                  )),
                  if (_tagImg != null) Positioned(top: 6, left: 8, child: _tagChip()),
+                 if (_edgeUnsure && !_quadTouched && tab == 0)
+                   Positioned(top: _tagImg != null ? 48 : 6, left: 8, right: 8, child: _edgeHint()),
                 ]),
               ),
               if (widget.pageCount > 0) _pager(),
@@ -16423,6 +16568,7 @@ class _ScanDocScreenState extends State<ScanDocScreen> {
     try {
       if (opt.pdf) {
         final f = await buildScanPdf(d, balanced: opt.balanced, realCardSize: opt.realCard,
+            cutLines: opt.cutLines,
             onProgress: (a, b) {
           if (mounted) setState(() => progress = 'بنعمل الـ PDF $a/$b');
         });
@@ -16899,8 +17045,9 @@ class _DocFilterSheetState extends State<_DocFilterSheet> {
 // ---------------------------------------------------------------------
 class ScanExportOptions {
   final String name;
-  final bool pdf, balanced, realCard;
-  const ScanExportOptions(this.name, {this.pdf = true, this.balanced = true, this.realCard = true});
+  final bool pdf, balanced, realCard, cutLines;
+  const ScanExportOptions(this.name,
+      {this.pdf = true, this.balanced = true, this.realCard = true, this.cutLines = false});
 }
 
 class _ExportSheet extends StatefulWidget {
@@ -16914,7 +17061,15 @@ class _ExportSheet extends StatefulWidget {
 
 class _ExportSheetState extends State<_ExportSheet> {
   late final name = TextEditingController(text: widget.name);
-  bool pdf = true, balanced = true, realCard = true;
+  bool pdf = true, balanced = true, realCard = true, cutLines = false;
+
+  @override
+  void initState() {
+    super.initState();
+    cardCutLinesSetting().then((v) {
+      if (mounted) setState(() => cutLines = v);
+    });
+  }
 
   @override
   void dispose() {
@@ -16953,6 +17108,18 @@ class _ExportSheetState extends State<_ExportSheet> {
             if (widget.card && pdf)
               _seg<bool>('البطاقة', realCard, const [(true, 'مقاسها الحقيقي'), (false, 'ملء الصفحة')],
                   (v) => realCard = v),
+            if (widget.card && pdf && realCard)
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                title: const Text('خطوط القص', style: TextStyle(fontWeight: FontWeight.bold)),
+                subtitle: const Text('خط متقطع حوالين الوش والضهر على المقاس الحقيقي بالظبط علشان القص'),
+                value: cutLines,
+                onChanged: (v) {
+                  setState(() => cutLines = v);
+                  setCardCutLinesSetting(v);
+                },
+              ),
             const SizedBox(height: 6),
             Text(
                 balanced
@@ -16970,7 +17137,7 @@ class _ExportSheetState extends State<_ExportSheet> {
                 onPressed: () => Navigator.pop(
                     context,
                     ScanExportOptions(scanSafeName(name.text),
-                        pdf: pdf, balanced: balanced, realCard: realCard)),
+                        pdf: pdf, balanced: balanced, realCard: realCard, cutLines: cutLines)),
                 icon: const Icon(Icons.ios_share_rounded),
                 label: const Text('مشاركة', style: TextStyle(fontWeight: FontWeight.bold)),
               ),
@@ -16987,6 +17154,37 @@ class _ExportSheetState extends State<_ExportSheet> {
 // ---------------------------------------------------------------------
 const kIdCardLongMm = 85.6, kIdCardShortMm = 53.98;
 double _mm(double v) => v * 72 / 25.4;
+
+/// «خطوط القص» في PDF البطاقة (مقاسها الحقيقي): اختيار محفوظ، الافتراضي مقفول.
+Future<bool> cardCutLinesSetting() async {
+  try {
+    return (await SharedPreferences.getInstance()).getBool('cardCutLines') ?? false;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<void> setCardCutLinesSetting(bool v) async {
+  try {
+    await (await SharedPreferences.getInstance()).setBool('cardCutLines', v);
+  } catch (_) {}
+}
+
+/// خط قص متقطع على حدود الوش بالظبط (فوق الصورة، رفيع) — القص عليه بيطلع المقاس الحقيقي.
+pw.Widget _pdfCutFrame(pw.Widget child, double w, double h) => pw.SizedBox(
+      width: w,
+      height: h,
+      child: pw.Stack(children: [
+        pw.Positioned.fill(child: child),
+        pw.Positioned.fill(
+          child: pw.Container(
+            decoration: pw.BoxDecoration(
+              border: pw.Border.all(color: PdfColors.grey700, width: 0.6, style: pw.BorderStyle.dashed),
+            ),
+          ),
+        ),
+      ]),
+    );
 
 /// مقاس صورة داخل صفحة PDF: [contain] جوه المساحة المتاحة.
 ({double w, double h}) scanFit(double iw, double ih, double bw, double bh) {
@@ -17019,7 +17217,10 @@ pw.Widget _pdfMarked(pw.ImageProvider img, double w, double h, List<(pw.ImagePro
 /// بطاقة (صفحتين): صفحة A4 واحدة فيها الوش والضهر بنفس المقاس (حقيقي 85.6 مم أو ملء الصفحة).
 /// العلامات (توقيع/ختم) بتترسم طبقة فوق الصورة في الـ PDF بس. الملف بيتحفظ في مجلد المستند.
 Future<File> buildScanPdf(ScanDoc d,
-    {bool balanced = true, bool realCardSize = true, void Function(int, int)? onProgress}) async {
+    {bool balanced = true,
+    bool realCardSize = true,
+    bool? cutLines,
+    void Function(int, int)? onProgress}) async {
   final doc = pw.Document(title: d.name);
   Future<Uint8List> pageBytes(String p) async {
     final b = await File(p).readAsBytes();
@@ -17056,6 +17257,12 @@ Future<File> buildScanPdf(ScanDoc d,
         sizes[i] = f.$2 >= f.$3 ? (w: long, h: long * f.$3 / f.$2) : (w: long * f.$2 / f.$3, h: long);
       }
     }
+    final cut = realCardSize && (cutLines ?? await cardCutLinesSetting());
+    pw.Widget face(int i) {
+      final m = _pdfMarked(faces[i].$1, sizes[i].w, sizes[i].h, faces[i].$4);
+      return cut ? _pdfCutFrame(m, sizes[i].w, sizes[i].h) : m;
+    }
+
     doc.addPage(pw.Page(
       pageFormat: fmt,
       margin: pw.EdgeInsets.all(_mm(15)),
@@ -17063,9 +17270,9 @@ Future<File> buildScanPdf(ScanDoc d,
         mainAxisAlignment: realCardSize ? pw.MainAxisAlignment.start : pw.MainAxisAlignment.spaceEvenly,
         children: [
           if (realCardSize) pw.SizedBox(height: _mm(20)),
-          pw.Center(child: _pdfMarked(faces[0].$1, sizes[0].w, sizes[0].h, faces[0].$4)),
+          pw.Center(child: face(0)),
           pw.SizedBox(height: gap),
-          pw.Center(child: _pdfMarked(faces[1].$1, sizes[1].w, sizes[1].h, faces[1].$4)),
+          pw.Center(child: face(1)),
         ],
       ),
     ));
