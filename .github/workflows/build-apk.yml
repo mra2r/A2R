@@ -582,14 +582,21 @@ jobs:
             apk-signature-report.txt
             apk-min-sdk.txt
           fail_on_unmatched_files: true
-          make_latest: true
+          # النسخة الجديدة بتطلع «تجريبي» (Pre-release): التحديث اللي جوه التطبيق مبيشوفهاش لحد ما أحمد
+          # يجرّبها وينشرها بإيده (Edit release → يشيل Pre-release ويعلّم Set as the latest release).
+          prerelease: true
+          make_latest: false
 
       - name: Keep only the latest 5 main releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release list --limit 200 --json tagName,createdAt \
-            --jq '[.[] | select(.tagName | startswith("v1."))] | sort_by(.createdAt) | reverse | .[5:][].tagName' |
+          # بيفضل: آخر 5 نسخ تجريبية + آخر نسختين منشورتين (الحالية + اللي قبلها للرجوع).
+          # النسخة المنشورة الحالية (Latest) عمرها ما بتتمسح.
+          gh release list --limit 200 --json tagName,createdAt,isPrerelease,isLatest,isDraft \
+            --jq '[.[] | select(.tagName | startswith("v1.")) | select(.isDraft | not)] | sort_by(.createdAt) | reverse
+                  | ([.[] | select(.isPrerelease)] | .[5:]) + ([.[] | select(.isPrerelease | not)] | .[2:])
+                  | .[] | select(.isLatest | not) | .tagName' |
           while read -r tag; do
             echo "Deleting old release $tag"
             gh release delete "$tag" --cleanup-tag --yes
