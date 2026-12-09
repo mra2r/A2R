@@ -7,6 +7,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:camera/camera.dart' as cam;
 import 'package:flutter/foundation.dart' show compute, listEquals;
+import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -639,6 +640,34 @@ Future<ui.Image> decodeImage(Uint8List b, {int? maxWidth}) async {
   return f.image;
 }
 
+/// حماية الرامات في موبايلات الكاميرا العالية (48 ميجا وأكتر): أي صورة فوق ٢٤ ميجابكسل بتتصغّر
+/// لـ ٢٤ ميجا بالظبط (نفس النسبة). اللي تحت كده مبيتلمسش خالص. ٢٤ ميجا = حوالي 5657×4243،
+/// أكبر من الصورة المجمّعة (١٦ ميجا) ومن مقاس واتساب HD (4096)، فالأرقام الصغيرة بتفضل زي ما هي.
+const kMaxImagePixels = 24000000;
+
+/// العرض المطلوب عشان الصورة متعديش [maxPx]، أو null لو مش محتاجة تصغير.
+int? capWidthFor(int w, int h, [int maxPx = kMaxImagePixels]) {
+  if (w <= 0 || h <= 0 || w * h <= maxPx) return null;
+  return math.max(1, (w * math.sqrt(maxPx / (w * h))).floor());
+}
+
+/// الضلع الأصغر المطلوب (لـ FlutterImageCompress) عشان الصورة متعديش [maxPx].
+int? capShortSideFor(int w, int h, [int maxPx = kMaxImagePixels]) {
+  if (w <= 0 || h <= 0 || w * h <= maxPx) return null;
+  return math.max(1, (math.min(w, h) * math.sqrt(maxPx / (w * h))).floor());
+}
+
+/// فك صورة كاملة، بس لو فوق ٢٤ ميجا بتتفك على ٢٤ ميجا (بدل ما تقفل التطبيق من قلة الرام).
+Future<ui.Image> decodeImageCapped(Uint8List b) async {
+  int? cw;
+  try {
+    final sz = await imageSize(b);
+    cw = capWidthFor(sz.w, sz.h);
+    if (cw != null) AppLog.i('decode cap ${sz.w}x${sz.h} -> w$cw');
+  } catch (_) {}
+  return decodeImage(b, maxWidth: cw);
+}
+
 /// أبعاد الصورة من غير ما نفك ضغطها (سريع وبيوفر ذاكرة).
 Future<({int w, int h})> imageSize(Uint8List bytes) async {
   final buf = await ui.ImmutableBuffer.fromUint8List(bytes);
@@ -986,7 +1015,7 @@ Future<Uint8List> applyFilter(Uint8List bytes, ScanFilter f,
   }
   if (f == ScanFilter.original) return bytes;
   try {
-    final img = await decodeImage(bytes);
+    final img = await decodeImageCapped(bytes);
     final w = img.width, h = img.height;
     ui.Image out;
     if (isCleanFilter(f)) {
@@ -1231,6 +1260,7 @@ Future<String> persistImage(String src, String name,
   final mode = await Store.perfMode();
   final maxSide = getMaxSide(mode, profile: profile);
   Uint8List? bytes;
+  int? srcCapSide; // لو المصدر فوق ٢٤ ميجا: الضلع الأصغر اللي يخليه ٢٤ ميجا
   // Receipt input keeps its real source JPEG. Filtering/cropping encodes once later.
   if (keepOriginal || profile != null) {
     // صور ماسح جوجل بتيجي مقصوصة ومعدولة جاهزة: نحفظها بأصلها بدون إعادة ضغط أو تصغير عشان متقلش جودتها
@@ -1238,7 +1268,9 @@ Future<String> persistImage(String src, String name,
       final raw = await File(src).readAsBytes();
       if (_isJpegHeader(raw)) {
         final sz = await imageSize(raw);
-        if (sz.w > 0 && sz.h > 0 && (profile != null || math.max(sz.w, sz.h) <= 4096)) {
+        srcCapSide = capShortSideFor(sz.w, sz.h);
+        if (sz.w > 0 && sz.h > 0 && srcCapSide == null &&
+            (profile != null || math.max(sz.w, sz.h) <= 4096)) {
           bytes = raw;
           await logImageQuality('source-preserved', raw, profile: profile);
         }
@@ -1249,10 +1281,19 @@ Future<String> persistImage(String src, String name,
   }
   if (bytes == null) {
     try {
+      if (srcCapSide == null && !(keepOriginal || profile != null)) {
+        // المسار العادي: بنعرف المقاس من الهيدر بس (من غير فك الصورة)
+        try {
+          final hdr = await File(src).readAsBytes();
+          final sz = await imageSize(hdr);
+          srcCapSide = capShortSideFor(sz.w, sz.h);
+        } catch (_) {}
+      }
+      final side = srcCapSide == null ? maxSide : math.min(maxSide, srcCapSide);
       bytes = await FlutterImageCompress.compressWithFile(
         src,
-        minWidth: maxSide,
-        minHeight: maxSide,
+        minWidth: side,
+        minHeight: side,
         quality: await Store.jpegQuality(profile: profile),
         format: CompressFormat.jpeg,
         keepExif: false,
@@ -1266,7 +1307,10 @@ Future<String> persistImage(String src, String name,
   if (bytes == null) {
     try {
       final raw = await File(src).readAsBytes();
-      final img = await decodeImage(raw, maxWidth: maxSide);
+      final rsz = await imageSize(raw);
+      final cw = capWidthFor(rsz.w, rsz.h);
+      final img = await decodeImage(raw,
+          maxWidth: cw == null ? maxSide : math.min(cw, maxSide));
       final bd = await img.toByteData(format: ui.ImageByteFormat.png);
       final w = img.width, h = img.height;
       img.dispose();
@@ -1862,8 +1906,8 @@ Future<(String, BatchMergeLayout)> buildBatchComposite(List<String> parts, {doub
 }
 
 Future<Uint8List> composeIdCard(String frontPath, String backPath) async {
-  final f = await decodeImage(await File(frontPath).readAsBytes());
-  final b = await decodeImage(await File(backPath).readAsBytes());
+  final f = await decodeImageCapped(await File(frontPath).readAsBytes());
+  final b = await decodeImageCapped(await File(backPath).readAsBytes());
   try {
     // بدقة الأصل من غير تصغير: العرض = أعرض وش + هوامش، والطول = الاتنين + فاصل صغير
     final inner = math.max(f.width, b.width).toDouble();
@@ -2052,7 +2096,7 @@ Future<String> waShareCopy(String path, {required bool enhance, bool fullRes = f
     final sz = await imageSize(raw);
     // من غير تحسين ومن غير تصغير: نبعت الأصل زي ما هو (مفيش أي إعادة ضغط تقلل الجودة)
     if (!enhance && (fullRes || math.max(sz.w, sz.h) <= kWaMaxSide)) return path;
-    final img = await decodeImage(raw);
+    final img = await decodeImage(raw, maxWidth: capWidthFor(sz.w, sz.h));
     final w = img.width, h = img.height;
     final bd = await img.toByteData(format: ui.ImageByteFormat.rawRgba);
     img.dispose();
@@ -2249,8 +2293,8 @@ Future<String> sysShareCopy(String path, Session s) async {
     final dir = (await Store.dir()).path;
     final raw = await File(path).readAsBytes();
     final sz = await imageSize(raw);
-    // من غير تصغير: صورة السيستم بتتبعت بمقاسها المخزّن
-    final src = await decodeImage(raw);
+    // من غير تصغير: صورة السيستم بتتبعت بمقاسها المخزّن (إلا لو فوق ٢٤ ميجا: بتتفك على ٢٤ ميجا)
+    final src = await decodeImage(raw, maxWidth: capWidthFor(sz.w, sz.h));
     final w = src.width, h = src.height;
     final text = sysStripText(s.unit, DateTime.now());
     TextPainter mk(double f) => TextPainter(
@@ -2516,11 +2560,14 @@ class SavedSlots {
     return out;
   }
 
-  static List<Map<String, Object?>> decode(String? raw) {
+  static List<Map<String, Object?>> decode(String? raw) => tryDecode(raw) ?? [];
+
+  /// زي decode بس بيرجّع null لو النص موجود ومش مقروء (عشان منكتبش فوق قايمة بايظة ولا ننضف ملفاتها).
+  static List<Map<String, Object?>>? tryDecode(String? raw) {
     if (raw == null || raw.isEmpty) return [];
     try {
       final l = jsonDecode(raw);
-      if (l is! List) return [];
+      if (l is! List) return null;
       return [
         for (final e in l)
           if (e is Map)
@@ -2535,7 +2582,7 @@ class SavedSlots {
             }
       ];
     } catch (_) {
-      return [];
+      return null;
     }
   }
 
@@ -2563,6 +2610,12 @@ class Store {
     if (_hotImgPath == path) {
       _hotImgPath = null;
       _hotImgBytes = null;
+    }
+    final sink = Zone.current[#a2rTrash];
+    if (sink is TrashSink) {
+      // مسح بإيد الموظف: الملف بيروح سلة المحذوفات (٧ أيام) بدل المسح النهائي
+      await sink.take(path);
+      return;
     }
     try {
       final f = File(path);
@@ -3147,6 +3200,33 @@ class Store {
   }
 
   /// مسح صورة من الأرشيف نهائياً.
+  /// مسح الباتش المفتوح بإيد الموظف: بيروح السلة، ولو اترجّع بيظهر في «ملفاتي».
+  static Future<void> trashCurrentBatch() async {
+    final p = await _p;
+    final cur = _readCur(p, true);
+    await Trash.run('batch', Trash.titleOf(cur, true), cur, () async {
+      await keptToArchive(true);
+      await clearBatchImg();
+    });
+  }
+
+  /// مسح صور الإيصالات المفتوحة بإيد الموظف (الـ PDF مش جزء منها، ليه زرار لوحده).
+  static Future<void> trashCurrentDraft() async {
+    final p = await _p;
+    final cur = <String, Object?>{
+      for (final k in ['draft', 'rcSentAt', 'rcSentImgs'])
+        if (_readCur(p, false)[k] != null) k: _readCur(p, false)[k],
+    };
+    await Trash.run('receipts', Trash.titleOf(cur, false), cur, () async {
+      await keptToArchive(false);
+      await clearDraft();
+    });
+  }
+
+  /// مسح ملف محفوظ لوحده (الأرشيف) بإيد الموظف → السلة.
+  static Future<void> trashArchived(String path) =>
+      Trash.run('file', Trash.fileTitle(path), null, () => unarchive(path));
+
   static Future<void> unarchive(String path) async {
     final p = await _p;
     final l = p.getStringList('archive') ?? [];
@@ -3388,9 +3468,11 @@ class Store {
       }
     }
     if (moved.isEmpty) return;
+    final sink = Zone.current[#a2rTrash];
     for (final f in moved) {
       if (!arch.contains(f)) arch.add(f);
       await setKept(f, false);
+      if (sink is TrashSink) sink.archived.add(f);
     }
     await p.setStringList('archive', arch);
     if (batch) {
@@ -3438,20 +3520,58 @@ class Store {
 
   static Future<void> _writeSaved(
       SharedPreferences p, bool batch, List<Map<String, Object?>> l) async {
+    final k = _savedKey(batch);
     if (l.isEmpty) {
-      await p.remove(_savedKey(batch));
+      await p.remove(k);
+      await p.remove('$k.bak');
     } else {
-      await p.setString(_savedKey(batch), SavedSlots.encode(l));
+      final enc = SavedSlots.encode(l);
+      await p.setString(k, enc);
+      await p.setString('$k.bak', enc); // آخر نسخة سليمة، لو الأصلية باظت
     }
+  }
+
+  /// قراية قايمة «ملفاتي» بأمان: لو باظت بنرجع لآخر نسخة سليمة (.bak). ولو الاتنين بايظين
+  /// النص البايظ بيتحفظ في .bad (مبيتكتبش فوقه) والتنظيف الجاي مبيمسحش ولا ملف (بيحطها في ملفاتي).
+  static Future<List<Map<String, Object?>>> _loadSaved(SharedPreferences p, bool batch) async {
+    final k = _savedKey(batch);
+    final raw = p.getString(k);
+    final l = SavedSlots.tryDecode(raw);
+    if (l != null) return l;
+    AppLog.i('saved $k unreadable (${raw?.length ?? 0} chars)');
+    if (p.getString('$k.bad') == null && raw != null) await p.setString('$k.bad', raw);
+    final bakRaw = p.getString('$k.bak');
+    final bak = SavedSlots.tryDecode(bakRaw);
+    if (bak != null && bakRaw != null && bakRaw.isNotEmpty) {
+      await p.setString(k, bakRaw);
+      return bak;
+    }
+    await p.setBool('savedRescue', true);
+    await p.remove(k);
+    return [];
   }
 
   /// الباتشات/الإيصالات المحفوظة في "ملفاتي"، الأحدث الأول.
   static Future<List<Map<String, Object?>>> saved(bool batch) async {
     final p = await _p;
-    final raw = SavedSlots.decode(p.getString(_savedKey(batch)));
+    final raw = await _loadSaved(p, batch);
     final l = SavedSlots.prune(raw, batch, (f) => File(f).existsSync());
     if (jsonEncode(l) != jsonEncode(raw)) await _writeSaved(p, batch, l);
     return l;
+  }
+
+  /// رجوع باتش/إيصالات من السلة: بترجع في «ملفاتي» مكانها حسب وقت حفظها.
+  static Future<void> restoreSlot(bool batch, Map<String, Object?> slot) async {
+    final p = await _p;
+    final l = await saved(batch);
+    final s = SavedSlots.tryDecode(jsonEncode([slot]));
+    if (s == null || s.isEmpty) return;
+    final it = s.first;
+    it['savedAt'] ??= DateTime.now().millisecondsSinceEpoch;
+    l.add(it);
+    l.sort((a, b) => ((b['savedAt'] as int?) ?? 0).compareTo((a['savedAt'] as int?) ?? 0));
+    final pr = SavedSlots.prune(l, batch, (f) => File(f).existsSync());
+    await _writeSaved(p, batch, pr);
   }
 
   /// قبل ما نفتح باتش/إيصالات جديدة: اللي شغالين عليه يتحفظ في "ملفاتي" (اتبعت أو لأ).
@@ -3459,8 +3579,40 @@ class Store {
     final p = await _p;
     final st = SavedSlots.stash(
         _readCur(p, batch), await saved(batch), batch, DateTime.now().millisecondsSinceEpoch);
-    await _writeSaved(p, batch, st.saved);
-    await _writeCur(p, st.cur, batch);
+    await _applySlotOp(p, batch, st.saved, st.cur);
+  }
+
+  /// النقل بين الشاشة و«ملفاتي» خطوة واحدة: الحالة الجديدة كلها بتتكتب الأول في مفتاح واحد
+  /// (slotOp)، وبعدين بتتطبق، وبعدين المفتاح بيتشال. لو التطبيق اتقفل في النص، أول ما يفتح
+  /// بيكمّل نفس النقلة (recoverSlotOp) فمفيش حاجة بتضيع ولا بتتكرر.
+  static Future<void> _applySlotOp(SharedPreferences p, bool batch,
+      List<Map<String, Object?>> saved, Map<String, Object?> cur) async {
+    await p.setString('slotOp', jsonEncode({'b': batch, 's': saved, 'c': cur}));
+    await _writeSaved(p, batch, saved);
+    await _writeCur(p, cur, batch);
+    await p.remove('slotOp');
+  }
+
+  static Future<void> recoverSlotOp() async {
+    final p = await _p;
+    final raw = p.getString('slotOp');
+    if (raw == null) return;
+    try {
+      final j = jsonDecode(raw);
+      if (j is Map && j['b'] is bool) {
+        final batch = j['b'] as bool;
+        final saved = SavedSlots.tryDecode(jsonEncode(j['s'] ?? []));
+        final cur = SavedSlots.tryDecode(jsonEncode([j['c'] ?? {}]));
+        if (saved != null && cur != null && cur.isNotEmpty) {
+          AppLog.i('slotOp: finishing interrupted move');
+          await _writeSaved(p, batch, saved);
+          await _writeCur(p, cur.first, batch);
+        }
+      }
+    } catch (e, st) {
+      AppLog.e('slotOp', e, st);
+    }
+    await p.remove('slotOp');
   }
 
   /// فتح واحد من "ملفاتي" للتعديل (اللي كان مفتوح بيتحفظ مكانه).
@@ -3468,12 +3620,19 @@ class Store {
     final p = await _p;
     final st = SavedSlots.reopen(_readCur(p, batch), await saved(batch), i, batch,
         DateTime.now().millisecondsSinceEpoch);
-    await _writeSaved(p, batch, st.saved);
-    await _writeCur(p, st.cur, batch);
+    await _applySlotOp(p, batch, st.saved, st.cur);
   }
 
   /// مسح واحد من "ملفاتي" بإيد الموظف. الصور المعلّم عليها "احتفظ بيها" بتروح للأرشيف بدل المسح.
   static Future<void> deleteSaved(bool batch, int i) async {
+    final l0 = await saved(batch);
+    if (i < 0 || i >= l0.length) return;
+    final it = l0[i];
+    await Trash.run(batch ? 'batch' : 'receipts', Trash.titleOf(it, batch), it,
+        () => _deleteSavedRaw(batch, i));
+  }
+
+  static Future<void> _deleteSavedRaw(bool batch, int i) async {
     final p = await _p;
     final l = await saved(batch);
     if (i < 0 || i >= l.length) return;
@@ -3497,6 +3656,8 @@ class Store {
         arch.add(f);
         archChanged = true;
         await setKept(f, false);
+        final sink = Zone.current[#a2rTrash];
+        if (sink is TrashSink) sink.archived.add(f);
       } else {
         await del(f);
       }
@@ -3507,6 +3668,20 @@ class Store {
   /// مسح أي ملفات مؤقتة مش تابعة لمسودة أو PDF شغّال. مبتشتغلش لو فيه عملية شغالة.
   static Future<void> cleanup() async {
     if (working > 0) return;
+    await recoverSlotOp();
+    try {
+      await Trash.purge();
+    } catch (e, st) {
+      AppLog.e('trash.purge', e, st);
+    }
+    final p0 = await _p;
+    // قوايم «ملفاتي» بتتقري الأول (لو باظت ومفيش نسخة سليمة بيتعلّم savedRescue)
+    await saved(true);
+    await saved(false);
+    final scanRaw = p0.getString(ScanDocs.key);
+    final scanBad = scanRaw != null && scanRaw.isNotEmpty && ScanDocs.decodeList(scanRaw).isEmpty &&
+        !RegExp(r'^\s*\[\s*\]\s*$').hasMatch(scanRaw);
+    final rescue = (p0.getBool('savedRescue') ?? false) || scanBad;
     final keep = <String>{...await draft(), ...await pdfImgs(), ...await archive()};
     final bi = await batchImg();
     if (bi != null) keep.add(bi);
@@ -3526,6 +3701,7 @@ class Store {
       }
     }
     keep.addAll(keep.map(baseOf).toList());
+    final orphans = <String>[];
     await for (final e in (await dir()).list()) {
       if (working > 0) return;
       if (e is File && !keep.contains(e.path)) {
@@ -3536,9 +3712,504 @@ class Store {
         } catch (_) {
           continue;
         }
-        await del(e.path);
+        orphans.add(e.path);
       }
     }
+    if (rescue) {
+      // القايمة اتبوظت: مفيش ولا ملف يتمسح. الصور والـ PDF يتحطوا في «ملفاتي» كملفات لوحدهم.
+      final arch = p0.getStringList('archive') ?? [];
+      var n = 0;
+      for (final f in orphans) {
+        final low = f.toLowerCase();
+        if (low.endsWith('_base.jpg')) continue;
+        if (!(low.endsWith('.jpg') || low.endsWith('.jpeg') || low.endsWith('.png') || low.endsWith('.pdf'))) continue;
+        if (!arch.contains(f)) {
+          arch.add(f);
+          n++;
+        }
+      }
+      await p0.setStringList('archive', arch);
+      await p0.remove('savedRescue');
+      if (n > 0) await p0.setInt('savedRescueCount', n);
+      AppLog.i('cleanup: rescue mode, $n files kept in archive, nothing deleted');
+      return;
+    }
+    if (orphans.isEmpty || working > 0) return;
+    // الملفات اللي ملهاش صاحب بتروح السلة (٧ أيام) بدل المسح على طول
+    await Trash.run('auto', 'ملفات اتنضّفت تلقائي', null, () async {
+      for (final f in orphans) {
+        await del(f);
+      }
+    });
+  }
+}
+
+// =====================================================================
+//  سلة المحذوفات: أي مسح بإيد الموظف من «ملفاتي» بيروح هنا ٧ أيام وبعدين بيتمسح نهائي.
+// =====================================================================
+
+/// بيستلم الملفات اللي Store.del بيمسحها جوه Trash.run (بدل المسح النهائي).
+class TrashSink {
+  final String id;
+  final Directory dir;
+  final files = <Map<String, String>>[]; // {o: المسار الأصلي, t: مكانه في السلة}
+  final archived = <String>[]; // صور «احتفظ بيها» اللي المسح ودّاها الأرشيف
+  final wasKept = <String>[];
+  final wasArch = <String>[];
+  Future<void> Function()? onChange;
+  TrashSink(this.id, this.dir);
+
+  Future<void> take(String path) async {
+    for (final src in <String>{path, Store.baseOf(path)}) {
+      final f = File(src);
+      if (!await f.exists()) continue;
+      if (!await dir.exists()) await dir.create(recursive: true);
+      final t = '${dir.path}/${files.length}_${src.split('/').last}';
+      await Trash.moveFile(src, t);
+      files.add({'o': src, 't': t});
+    }
+    final p = await SharedPreferences.getInstance();
+    final kept = p.getStringList('kept');
+    if (kept != null && kept.remove(path)) {
+      await p.setStringList('kept', kept);
+      wasKept.add(path);
+    }
+    final arch = p.getStringList('archive');
+    if (arch != null && arch.remove(path)) {
+      await p.setStringList('archive', arch);
+      wasArch.add(path);
+    }
+    await onChange?.call();
+  }
+}
+
+class Trash {
+  static const life = Duration(days: 7);
+  static const autoCapBytes = 300 * 1024 * 1024; // التنضيف التلقائي مياخدش أكتر من كده في السلة
+  static const key = 'trash';
+  static const _perPathKeys = ['pos:', 'edit:', 'notag:', 'enh:', 'ocr:', 'quality:', 'pendingEdit:'];
+
+  static Future<Directory> root() async => Directory('${(await Store.dir()).path}/.trash');
+
+  /// نقل ملف: rename (لحظي) ولو مانفعش نسخ + تأكيد الحجم + مسح الأصل.
+  static Future<void> moveFile(String a, String b) async {
+    try {
+      await File(a).rename(b);
+      return;
+    } catch (_) {}
+    final src = File(a);
+    final c = await src.copy(b);
+    if (await c.length() != await src.length()) {
+      await c.delete();
+      throw Exception('نسخ الملف ماكملش');
+    }
+    await src.delete();
+  }
+
+  static List<Map<String, Object?>>? _decode(String? raw) {
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final j = jsonDecode(raw);
+      if (j is! List) return null;
+      return [for (final e in j) if (e is Map) e.map((k, v) => MapEntry(k.toString(), v as Object?))];
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static List<Map<String, String>> filesOf(Map<String, Object?> e) => [
+        if (e['files'] is List)
+          for (final f in e['files'] as List)
+            if (f is Map && f['o'] is String && f['t'] is String)
+              {'o': f['o'] as String, 't': f['t'] as String},
+      ];
+
+  static List<String> strs(Object? v) => SavedSlots.strList(v);
+
+  /// الأحدث الأول.
+  static Future<List<Map<String, Object?>>> list() async {
+    final l = _decode((await SharedPreferences.getInstance()).getString(key)) ?? [];
+    l.sort((a, b) => ((b['at'] as num?) ?? 0).compareTo((a['at'] as num?) ?? 0));
+    return l;
+  }
+
+  static Future<void> _save(SharedPreferences p, List<Map<String, Object?>> l) async {
+    if (l.isEmpty) {
+      await p.remove(key);
+    } else {
+      await p.setString(key, jsonEncode(l));
+    }
+  }
+
+  static Future<int> count() async => (await list()).length;
+
+  static String titleOf(Map<String, Object?> s, bool batch) {
+    if (batch) {
+      final n = strs(s['batchParts']).length;
+      return n > 1 ? 'باتش ($n باتشات)' : 'باتش';
+    }
+    final n = strs(s['draft']).length;
+    return n > 0 ? 'إيصالات الدفع ($n صورة)' : 'إيصالات الدفع';
+  }
+
+  static String fileTitle(String path) =>
+      path.toLowerCase().endsWith('.pdf') ? 'ملف PDF محفوظ' : 'صورة محفوظة';
+
+  /// بيشغّل [body] (مسح بإيد الموظف) والملفات اللي بتتمسح جواه بتروح السلة.
+  /// بيرجّع رقم المدخل في السلة (عشان «رجّع» في الرسالة)، أو null لو مفيش حاجة اتمسحت.
+  static Future<String?> run(String kind, String title, Map<String, Object?>? slot,
+      Future<void> Function() body) async {
+    final p = await SharedPreferences.getInstance();
+    final now = DateTime.now();
+    var id = '${now.millisecondsSinceEpoch}_${math.Random().nextInt(1 << 30)}';
+    final prior = <Map<String, String>>[];
+    if (kind == 'auto') {
+      // التنضيف التلقائي: مدخل واحد لكل يوم
+      for (final e in _decode(p.getString(key)) ?? <Map<String, Object?>>[]) {
+        final at = DateTime.fromMillisecondsSinceEpoch(((e['at'] as num?) ?? 0).toInt());
+        if (e['kind'] == 'auto' && at.year == now.year && at.month == now.month && at.day == now.day) {
+          id = e['id'].toString();
+          prior.addAll(filesOf(e));
+        }
+      }
+    }
+    final sink = TrashSink(id, Directory('${(await root()).path}/$id'));
+    sink.files.addAll(prior);
+    Future<void> persist() async {
+      final l = _decode(p.getString(key));
+      if (l == null) return; // قايمة السلة بايظة: منكتبش فوقها (الملفات نفسها في فولدر السلة)
+      l.removeWhere((e) => e['id'] == id);
+      l.add({
+        'id': id,
+        'at': now.millisecondsSinceEpoch,
+        'kind': kind,
+        'title': title,
+        'files': sink.files,
+        'slot': ?slot,
+        'archived': sink.archived,
+        'wasKept': sink.wasKept,
+        'wasArch': sink.wasArch,
+      });
+      await _save(p, l);
+    }
+
+    sink.onChange = persist;
+    await runZoned(body, zoneValues: {#a2rTrash: sink});
+    if (sink.files.isEmpty && sink.archived.isEmpty) return null;
+    await persist();
+    return id;
+  }
+
+  /// رجوع حاجة من السلة لمكانها (الباتش/الإيصالات بترجع في «ملفاتي»).
+  static Future<bool> restore(String id) async {
+    final p = await SharedPreferences.getInstance();
+    final l = _decode(p.getString(key));
+    if (l == null) return false;
+    final i = l.indexWhere((e) => e['id'] == id);
+    if (i < 0) return false;
+    final e = l[i];
+    final kind = e['kind']?.toString() ?? '';
+    final back = <String>[];
+    for (final f in filesOf(e)) {
+      try {
+        if (await File(f['t']!).exists()) {
+          if (!await File(f['o']!).exists()) await moveFile(f['t']!, f['o']!);
+        }
+        if (await File(f['o']!).exists()) back.add(f['o']!);
+      } catch (err, st) {
+        AppLog.e('trash.restore', err, st);
+      }
+    }
+    final kept = p.getStringList('kept') ?? [];
+    for (final f in strs(e['wasKept'])) {
+      if (!kept.contains(f)) kept.add(f);
+    }
+    await p.setStringList('kept', kept);
+    final arch = p.getStringList('archive') ?? [];
+    for (final f in strs(e['wasArch'])) {
+      if (!arch.contains(f) && back.contains(f)) arch.add(f);
+    }
+    final slot = e['slot'];
+    if (slot is Map && (kind == 'batch' || kind == 'receipts')) {
+      for (final f in strs(e['archived'])) {
+        arch.remove(f);
+        if (!kept.contains(f)) kept.add(f);
+      }
+      await p.setStringList('kept', kept);
+      await Store.restoreSlot(kind == 'batch', Map<String, Object?>.from(slot));
+    } else if (kind == 'file' || kind == 'auto') {
+      for (final f in back) {
+        final low = f.toLowerCase();
+        if (low.endsWith('_base.jpg')) continue;
+        if (!arch.contains(f)) arch.add(f);
+      }
+    }
+    await p.setStringList('archive', arch);
+    l.removeAt(i);
+    await _save(p, l);
+    await _rmDir(id);
+    return true;
+  }
+
+  static Future<void> _rmDir(String id) async {
+    try {
+      final d = Directory('${(await root()).path}/$id');
+      if (await d.exists()) await d.delete(recursive: true);
+    } catch (e, st) {
+      AppLog.e('trash.rm', e, st);
+    }
+  }
+
+  static Future<void> _forget(SharedPreferences p, Map<String, Object?> e) async {
+    for (final f in filesOf(e)) {
+      try {
+        final t = File(f['t']!);
+        if (await t.exists()) await t.delete();
+      } catch (_) {}
+      if (await File(f['o']!).exists()) continue; // اسم اتاخد تاني: إعداداته مش بتاعة الملف ده
+      for (final k in _perPathKeys) {
+        await p.remove('$k${f['o']}');
+      }
+    }
+    await _rmDir(e['id'].toString());
+  }
+
+  /// مسح نهائي لحاجة واحدة من السلة (بإيد الموظف).
+  static Future<void> deleteForever(String id) async {
+    final p = await SharedPreferences.getInstance();
+    final l = _decode(p.getString(key));
+    if (l == null) return;
+    final i = l.indexWhere((e) => e['id'] == id);
+    if (i < 0) return;
+    await _forget(p, l.removeAt(i));
+    await _save(p, l);
+  }
+
+  static Future<void> emptyAll() async {
+    final p = await SharedPreferences.getInstance();
+    final l = _decode(p.getString(key));
+    if (l == null) return;
+    for (final e in l) {
+      await _forget(p, e);
+    }
+    await _save(p, []);
+  }
+
+  /// بيشتغل مع التنضيف أول ما التطبيق يفتح: اللي عدّى عليه ٧ أيام بيتمسح نهائي.
+  static Future<void> purge({DateTime? now}) async {
+    final p = await SharedPreferences.getInstance();
+    final l = _decode(p.getString(key));
+    if (l == null) {
+      AppLog.i('trash list unreadable — nothing purged');
+      return;
+    }
+    final t = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    final cut = t - life.inMilliseconds;
+    final keep = <Map<String, Object?>>[];
+    for (final e in l) {
+      if (((e['at'] as num?) ?? 0) < cut) {
+        await _forget(p, e);
+      } else {
+        keep.add(e);
+      }
+    }
+    // التنضيف التلقائي ميزوّدش عن autoCapBytes (الأقدم يتمسح الأول)
+    keep.sort((a, b) => ((b['at'] as num?) ?? 0).compareTo((a['at'] as num?) ?? 0));
+    var autoBytes = 0;
+    final out = <Map<String, Object?>>[];
+    for (final e in keep) {
+      if (e['kind'] == 'auto') {
+        var sz = 0;
+        for (final f in filesOf(e)) {
+          try {
+            sz += await File(f['t']!).length();
+          } catch (_) {}
+        }
+        if (autoBytes + sz > autoCapBytes && autoBytes > 0) {
+          await _forget(p, e);
+          continue;
+        }
+        autoBytes += sz;
+      }
+      out.add(e);
+    }
+    await _save(p, out);
+    // فولدرات في السلة ملهاش مدخل (التطبيق اتقفل وسط مسح) بتتمسح بعد نفس المدة
+    try {
+      final r = await root();
+      if (await r.exists()) {
+        final ids = {for (final e in out) e['id'].toString()};
+        await for (final d in r.list()) {
+          if (d is! Directory) continue;
+          final id = d.path.split('/').last;
+          if (ids.contains(id)) continue;
+          final ms = int.tryParse(id.split('_').first) ?? 0;
+          if (ms < cut) await d.delete(recursive: true);
+        }
+      }
+    } catch (e, st) {
+      AppLog.e('trash.orphans', e, st);
+    }
+  }
+}
+
+/// رسالة «اتنقل لسلة المحذوفات» وفيها «رجّع».
+void trashSnack(BuildContext context, String? id, VoidCallback after) {
+  if (id == null) return;
+  final m = ScaffoldMessenger.of(context);
+  m.hideCurrentSnackBar();
+  m.showSnackBar(SnackBar(
+    content: const Text('اتنقل لسلة المحذوفات (بيتمسح نهائي بعد ٧ أيام)', textDirection: TextDirection.rtl),
+    duration: const Duration(seconds: 6),
+    action: SnackBarAction(
+        label: 'رجّع',
+        onPressed: () async {
+          await Trash.restore(id);
+          after();
+        }),
+  ));
+}
+
+class TrashScreen extends StatefulWidget {
+  const TrashScreen({super.key});
+  @override
+  State<TrashScreen> createState() => _TrashScreenState();
+}
+
+class _TrashScreenState extends State<TrashScreen> {
+  List<Map<String, Object?>> items = [];
+  bool loading = true;
+  bool busy = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final l = await Trash.list();
+    if (!mounted) return;
+    setState(() {
+      items = l;
+      loading = false;
+    });
+  }
+
+  String _left(Map<String, Object?> e) {
+    final at = DateTime.fromMillisecondsSinceEpoch(((e['at'] as num?) ?? 0).toInt());
+    final d = Trash.life.inDays - DateTime.now().difference(at).inDays;
+    String two(int v) => v.toString().padLeft(2, '0');
+    final when = '${at.day}/${at.month} ${two(at.hour)}:${two(at.minute)}';
+    return 'اتمسح $when • ${d <= 1 ? 'هيتمسح نهائي النهارده أو بكرة' : 'هيتمسح نهائي بعد $d أيام'}';
+  }
+
+  String? _thumb(Map<String, Object?> e) {
+    for (final f in Trash.filesOf(e)) {
+      final t = f['t']!.toLowerCase();
+      if ((t.endsWith('.jpg') || t.endsWith('.jpeg') || t.endsWith('.png')) && !t.endsWith('_base.jpg')) {
+        if (File(f['t']!).existsSync()) return f['t'];
+      }
+    }
+    return null;
+  }
+
+  Future<void> _do(Future<void> Function() f) async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      await f();
+    } finally {
+      if (mounted) setState(() => busy = false);
+      await _load();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('سلة المحذوفات'),
+          actions: [
+            if (items.isNotEmpty)
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () async {
+                        if (!await askYesNo(context, 'تفضية السلة؟',
+                            'كل اللي في السلة هيتمسح نهائي ومش هيرجع.',
+                            yes: 'امسح الكل', no: 'إلغاء')) {
+                          return;
+                        }
+                        await _do(Trash.emptyAll);
+                      },
+                child: const Text('فضّي السلة'),
+              ),
+          ],
+        ),
+        body: loading
+            ? const Center(child: CircularProgressIndicator())
+            : items.isEmpty
+                ? const Center(child: Text('السلة فاضية'))
+                : ListView(
+                    padding: const EdgeInsets.all(12),
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 8),
+                        child: Text('اللي بتمسحه من «ملفاتي» بيفضل هنا ٧ أيام وتقدر ترجّعه، وبعدين بيتمسح نهائي.',
+                            style: TextStyle(fontSize: 12, color: Colors.grey)),
+                      ),
+                      for (final e in items)
+                        Card(
+                          key: ValueKey('trash:${e['id']}'),
+                          shape: kCardShape,
+                          child: ListTile(
+                            leading: Builder(builder: (_) {
+                              final th = _thumb(e);
+                              if (th == null) {
+                                return Icon(
+                                    e['kind'] == 'auto' ? Icons.cleaning_services_rounded : Icons.insert_drive_file_rounded,
+                                    size: 36);
+                              }
+                              return ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.file(File(th), width: 48, height: 48, fit: BoxFit.cover, cacheWidth: 150),
+                              );
+                            }),
+                            title: Text(e['title']?.toString() ?? ''),
+                            subtitle: Text(_left(e)),
+                            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+                              IconButton(
+                                  tooltip: 'رجّع',
+                                  icon: const Icon(Icons.restore_rounded),
+                                  onPressed: busy
+                                      ? null
+                                      : () => _do(() async {
+                                            final ok = await Trash.restore(e['id'].toString());
+                                            if (!context.mounted) return;
+                                            snack(context, ok ? 'رجع مكانه في «ملفاتي»' : 'مقدرتش أرجّعه');
+                                          })),
+                              IconButton(
+                                  tooltip: 'امسح نهائي',
+                                  icon: const Icon(Icons.delete_forever_rounded, color: Colors.red),
+                                  onPressed: busy
+                                      ? null
+                                      : () async {
+                                          if (!await askYesNo(context, 'مسح نهائي؟', 'مش هيرجع تاني.',
+                                              yes: 'امسح', no: 'إلغاء')) {
+                                            return;
+                                          }
+                                          await _do(() => Trash.deleteForever(e['id'].toString()));
+                                        }),
+                            ]),
+                          ),
+                        ),
+                    ],
+                  ),
+      ),
+    );
   }
 }
 
@@ -6286,10 +6957,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ],
                 )),
                 const SizedBox(height: 16),
-                OutlinedButton.icon(
-                  onPressed: () => AppUpdate.manualCheck(context),
-                  icon: const Icon(Icons.system_update_rounded),
-                  label: const Text('دوّر على تحديث'),
+                // ضغطة طويلة ثانيتين (مخفية، لأحمد بس): نسخة تجريبية متنشرتش لسه
+                RawGestureDetector(
+                  key: const ValueKey('updateBtn'),
+                  gestures: {
+                    LongPressGestureRecognizer:
+                        GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
+                      () => LongPressGestureRecognizer(duration: const Duration(seconds: 2)),
+                      (g) => g.onLongPress = () => AppUpdate.testerCheck(context),
+                    ),
+                  },
+                  child: OutlinedButton.icon(
+                    onPressed: () => AppUpdate.manualCheck(context),
+                    icon: const Icon(Icons.system_update_rounded),
+                    label: const Text('دوّر على تحديث'),
+                  ),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
@@ -6318,7 +7000,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 // =====================================================================
 
 /// الـ repo بتاع التطبيق نفسه: منه بنعرف آخر نسخة وننزّل الـ APK.
-const kUpdateRepo = 'mra2r/A2R';
+const kUpdateRepo = 'a2ra2r/A2R';
 const _kUpdateChannel = MethodChannel('a2r/update');
 
 /// رقم N من "v1.N" أو "1.N" (نفس ترقيم الـ workflow). أي شكل تاني = null.
@@ -6504,6 +7186,99 @@ class AppUpdate {
     }
   }
 
+  /// أحدث نسخة تجريبية (pre-release) فيها A2R.apk وأحدث من المتثبتة، من رد الـ API بتاع قايمة النسخ.
+  /// التحديث العادي عمره ما بيشوف التجريبي (بيقرا releases/latest بس، وGitHub بيستبعد التجريبي منها).
+  static AppRelease? pickPreRelease(Object? json, String local) {
+    if (json is! List) return null;
+    AppRelease? best;
+    for (final j in json) {
+      if (j is! Map || j['prerelease'] != true || j['draft'] == true) continue;
+      final tag = (j['tag_name'] ?? '').toString();
+      String? apk;
+      final assets = j['assets'];
+      if (assets is List) {
+        for (final a in assets) {
+          if (a is! Map) continue;
+          final name = (a['name'] ?? '').toString();
+          final u = (a['browser_download_url'] ?? '').toString();
+          if (!name.toLowerCase().endsWith('.apk') || u.isEmpty) continue;
+          apk = u;
+          if (name == 'A2R.apk') break;
+        }
+      }
+      if (apk == null || !a2rIsNewer(tag, local, unknownLocalIsOld: true)) continue;
+      if (best != null && !a2rIsNewer(tag, best.tag)) continue;
+      final page = (j['html_url'] ?? '').toString();
+      best = AppRelease(
+          tag: tag,
+          apkUrl: apk,
+          pageUrl: page.isEmpty ? 'https://github.com/$kUpdateRepo/releases' : page);
+    }
+    return best;
+  }
+
+  /// ok=false: مقدرناش نوصل لـ GitHub.
+  static Future<({bool ok, AppRelease? r})> fetchPreRelease() async {
+    final c = _client();
+    try {
+      final req = await c.getUrl(Uri.parse('https://api.github.com/repos/$kUpdateRepo/releases?per_page=30'));
+      req.headers.set(HttpHeaders.acceptHeader, 'application/vnd.github+json');
+      final res = await req.close().timeout(const Duration(seconds: 20));
+      final body = await res.transform(utf8.decoder).join().timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) return (ok: false, r: null);
+      return (ok: true, r: pickPreRelease(jsonDecode(body), kVersion));
+    } catch (e) {
+      AppLog.i('prerelease: $e');
+      return (ok: false, r: null);
+    } finally {
+      c.close(force: true);
+    }
+  }
+
+  /// ضغطة طويلة مخفية (ثانيتين) على «دوّر على تحديث»: لأحمد بس عشان يجرّب النسخة قبل ما ينشرها.
+  /// مبيظهرش لوحده أبداً، ومبيغيّرش التحديث العادي.
+  static Future<void> testerCheck(BuildContext context) async {
+    if (_downloading || _dialogOpen) return;
+    final nav = Navigator.of(context, rootNavigator: true);
+    _dialogOpen = true;
+    unawaited(showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (c) => const Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          content: Row(children: [
+            SizedBox(width: 22, height: 22, child: CircularProgressIndicator(strokeWidth: 2.5)),
+            SizedBox(width: 16),
+            Expanded(child: Text('بندوّر على نسخة تجريبية...')),
+          ]),
+        ),
+      ),
+    ));
+    final got = await fetchPreRelease();
+    nav.pop();
+    _dialogOpen = false;
+    if (!context.mounted) return;
+    if (!got.ok) {
+      snack(context, 'مقدرناش نوصل لـ GitHub دلوقتي. اتأكد من النت وجرّب تاني');
+      return;
+    }
+    final r = got.r;
+    if (r == null) {
+      snack(context, 'مفيش نسخة تجريبية أحدث');
+      return;
+    }
+    _dialogOpen = true;
+    try {
+      final go = await askYesNo(context, 'نسخة تجريبية ${r.tag} — جرّبها؟',
+          'النسخة اللي عندك v$kVersion. دي لسه متنشرتش للموظفين. بتتثبت فوق القديم وشغلك وملفاتك بيفضلوا زي ما هما.',
+          yes: 'جرّبها', no: 'لا');
+      if (go && context.mounted) await _install(context, r);
+    } finally {
+      _dialogOpen = false;
+    }
+  }
+
   static Future<Directory> _dir() async =>
       Directory('${(await getTemporaryDirectory()).path}/a2r_update');
 
@@ -6669,6 +7444,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   DateTime? receiptsSentAt; // نفس الكلام للإيصالات
   List<Map<String, Object?>> savedB = []; // باتشات قديمة في "ملفاتي" (الأحدث الأول)
   List<Map<String, Object?>> savedR = []; // إيصالات قديمة في "ملفاتي"
+  int trashN = 0; // عدد اللي في سلة المحذوفات
   bool busy = false;
 
   @override
@@ -6718,6 +7494,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
       AppLog.e('_init', e, st);
     }
     await _reload();
+    final pr = await SharedPreferences.getInstance();
+    final rescued = pr.getInt('savedRescueCount');
+    if (rescued != null) {
+      await pr.remove('savedRescueCount');
+      if (mounted) {
+        snack(context, 'قايمة «ملفاتي» كانت بايظة، فمفيش حاجة اتمسحت: الصور القديمة ($rescued) اتحطت في «ملفاتي» كملفات لوحدها');
+      }
+    }
     unawaited(_checkUpdate());
   }
 
@@ -6743,8 +7527,10 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
     final sc = (await ScanDocs.all()).length;
     final sb = await Store.saved(true);
     final sr = await Store.saved(false);
+    final tn = await Trash.count();
     if (!mounted) return;
     setState(() {
+      trashN = tn;
       saved = sv;
       scanCount = sc;
       savedB = sb;
@@ -6808,12 +7594,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
               tooltip: 'مسح',
               icon: const Icon(Icons.delete_rounded, color: Colors.red),
               onPressed: () async {
-                if (!await askYesNo(context, 'مسح الملف؟', 'هيتمسح نهائياً من التطبيق.',
+                if (!await askYesNo(context, 'مسح الملف؟',
+                    'هيروح سلة المحذوفات، وتقدر ترجّعه خلال ٧ أيام.',
                     yes: 'امسح', no: 'إلغاء')) {
                   return;
                 }
-                await Store.unarchive(path);
-                if (mounted) _reload();
+                final n0 = await Trash.count();
+                await Store.trashArchived(path);
+                if (mounted) await _afterTrash(n0);
               }),
         ]),
       ),
@@ -6874,14 +7662,15 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         context,
         batch ? 'مسح الباتش ده؟' : 'مسح الإيصالات دي؟',
         batch
-            ? 'الباتش وصورة السيستم بتاعته هيتمسحوا من التطبيق.'
-            : 'الصور والـ PDF بتوعها هيتمسحوا من التطبيق.',
+            ? 'الباتش وصورة السيستم بتاعته هيروحوا سلة المحذوفات، وتقدر ترجّعهم خلال ٧ أيام.'
+            : 'الصور والـ PDF بتوعها هيروحوا سلة المحذوفات، وتقدر ترجّعهم خلال ٧ أيام.',
         yes: 'امسح',
         no: 'إلغاء')) {
       return;
     }
+    final n0 = await Trash.count();
     await Store.deleteSaved(batch, i);
-    await _reload();
+    await _afterTrash(n0);
   }
 
   /// الباتشات والإيصالات القديمة مع بعض، الأحدث الأول.
@@ -6951,13 +7740,14 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _trashBatch() async {
-    if (!await askYesNo(context, 'مسح صورة الباتش؟', 'الصورة هتتمسح من التطبيق.',
+    if (!await askYesNo(context, 'مسح صورة الباتش؟',
+        'الصورة هتروح سلة المحذوفات، وتقدر ترجّعها خلال ٧ أيام.',
         yes: 'امسح', no: 'إلغاء')) {
       return;
     }
-    await Store.keptToArchive(true);
-    await Store.clearBatchImg();
-    await _reload();
+    final n0 = await Trash.count();
+    await Store.trashCurrentBatch();
+    await _afterTrash(n0);
   }
 
   Future<void> _openPdf() async {
@@ -7014,13 +7804,26 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _trashDraft() async {
-    if (!await askYesNo(context, 'مسح صور الإيصالات؟', 'كل الصور اللي لسه متبعتتش هتتمسح.',
+    if (!await askYesNo(context, 'مسح صور الإيصالات؟',
+        'الصور هتروح سلة المحذوفات، وتقدر ترجّعها خلال ٧ أيام.',
         yes: 'امسح', no: 'إلغاء')) {
       return;
     }
-    await Store.keptToArchive(false);
-    await Store.clearDraft();
+    final n0 = await Trash.count();
+    await Store.trashCurrentDraft();
+    await _afterTrash(n0);
+  }
+
+  /// بعد أي مسح: رسالة فيها «رجّع» لآخر حاجة راحت السلة.
+  Future<void> _afterTrash(int before) async {
+    final l = await Trash.list();
     await _reload();
+    if (!mounted || l.isEmpty) return;
+    final at = ((l.first['at'] as num?) ?? 0).toInt();
+    if (DateTime.now().millisecondsSinceEpoch - at > 15000) return;
+    trashSnack(context, l.first['id']?.toString(), () {
+      if (mounted) _reload();
+    });
   }
 
   Widget _big(IconData icon, String label, VoidCallback onTap, {required bool sent, bool compact = false}) {
@@ -7205,7 +8008,7 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
         ),
         ];
         final files = <Widget>[
-        if (draft.isNotEmpty || pf != null || bi != null || saved.isNotEmpty || scanCount > 0 || savedB.isNotEmpty || savedR.isNotEmpty) ...[
+        if (draft.isNotEmpty || pf != null || bi != null || saved.isNotEmpty || scanCount > 0 || savedB.isNotEmpty || savedR.isNotEmpty || trashN > 0) ...[
           const SizedBox(height: 24),
           const Text('ملفاتي',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
@@ -7292,6 +8095,20 @@ class _MainScreenState extends State<MainScreen> with WidgetsBindingObserver {
               ),
             ),
           for (final sp in saved) _savedCard(sp),
+          if (trashN > 0)
+            Card(
+              key: const ValueKey('trashCard'),
+              shape: kCardShape,
+              child: ListTile(
+                leading: const Icon(Icons.delete_outline_rounded, size: 32),
+                title: Text('سلة المحذوفات ($trashN)'),
+                subtitle: const Text('اللي اتمسح بيفضل ٧ أيام وتقدر ترجّعه'),
+                onTap: () async {
+                  await _open(const TrashScreen());
+                  if (mounted) _reload();
+                },
+              ),
+            ),
         ],
         const SizedBox(height: 24),
         Center(
